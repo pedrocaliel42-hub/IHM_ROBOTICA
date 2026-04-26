@@ -10,12 +10,18 @@ Passo 7.4: Features extras (trail, labels, envelope, câmera presets)
 """
 
 import math
+import os
+import sys
 import numpy as np
+
+# Configurar VTK para não crashar no X11/Linux
+if sys.platform.startswith("linux"):
+    os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
 
 import pyvista as pv
 pv.global_theme.allow_empty_mesh = True
-# Desativar anti-aliasing pesado que causa problemas em GPUs integradas Linux
 pv.global_theme.multi_samples = 1
+pv.global_theme.anti_aliasing = None
 from pyvistaqt import QtInteractor
 from PyQt6.QtCore import QTimer
 
