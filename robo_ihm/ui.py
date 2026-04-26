@@ -122,6 +122,7 @@ class RobotIHMWindow(QMainWindow):
         self.serial_worker.error_occurred.connect(self._on_error)
         self._esp_responded = False
         self._last_3d_update = 0.0  # throttle para 3D
+        self._seq_worker = None  # referência para SequenceWorker
 
         self.config = ROBOT_CONFIG
         self.dh_params = self.config["dh_params"]
@@ -181,8 +182,9 @@ class RobotIHMWindow(QMainWindow):
 
         # Dropdown Porta
         self.dd_port = QComboBox()
+        self.dd_port.setEditable(True)  # permite digitar porta manual
         ports = SerialManager.list_ports()
-        self.dd_port.addItems(ports if ports else ["COM1"])
+        self.dd_port.addItems(ports if ports else ["MODO TESTE"])
         layout.addWidget(self.dd_port)
 
         # Dropdown Baud
@@ -1112,7 +1114,7 @@ class RobotIHMWindow(QMainWindow):
         self._seq_worker.start()
 
     def _on_seq_stop(self):
-        if hasattr(self, "_seq_worker") and self._seq_worker.isRunning():
+        if self._seq_worker is not None and self._seq_worker.isRunning():
             self._seq_worker.stop()
             self.seq_status.setText("Parado")
 
@@ -1216,6 +1218,29 @@ class RobotIHMWindow(QMainWindow):
         self.status_label.setText("Status: PARADA DE EMERGÊNCIA")
         self.statusBar().showMessage("⚠ PARADA DE EMERGÊNCIA ⚠")
 
+    # =========================================================================
+    # CLEANUP AO FECHAR (cross-platform)
+    # =========================================================================
+    def closeEvent(self, event):
+        """Para todas as threads antes de fechar a janela."""
+        # Parar sequência se rodando
+        if self._seq_worker is not None and self._seq_worker.isRunning():
+            self._seq_worker.stop()
+            self._seq_worker.wait(3000)
+
+        # Desconectar serial (para threads de leitura/escrita)
+        if self.serial_worker.connected:
+            self.serial_worker.disconnect()
+
+        # Fechar widget 3D (libera contexto OpenGL)
+        if hasattr(self, "widget_3d") and self.widget_3d is not None:
+            try:
+                self.widget_3d.close()
+            except Exception:
+                pass
+
+        event.accept()
+
 
 # =============================================================================
 # SEQUENCE WORKER (QThread)
@@ -1240,7 +1265,13 @@ class SequenceWorker(QThread):
             self.serial_worker.send_angles(pt["angles"], pt["gripper"])
             pct = int((r + 1) / total * 100)
             self.progress.emit(pct)
-            time.sleep(pt["delay_ms"] / 1000.0)
+            # Sleep interruptível (verifica _running a cada 50ms)
+            remaining = pt["delay_ms"] / 1000.0
+            while remaining > 0 and self._running:
+                step = min(0.05, remaining)
+                time.sleep(step)
+                remaining -= step
 
     def stop(self):
         self._running = False
+        self.wait(3000)

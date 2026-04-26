@@ -46,12 +46,23 @@ class SerialManager:
 
     @staticmethod
     def list_ports() -> List[str]:
-        """Lista portas seriais disponíveis."""
+        """Lista portas seriais disponíveis (Windows, Linux, macOS)."""
         try:
             import serial.tools.list_ports
             ports = serial.tools.list_ports.comports()
-            return [p.device for p in ports] if ports else ["COM1", "COM2", "COM3"]
+            if ports:
+                return [p.device for p in ports]
         except Exception:
+            pass
+        # Fallback por SO
+        import sys
+        if sys.platform.startswith("linux"):
+            import glob
+            return glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*") or ["/dev/ttyUSB0"]
+        elif sys.platform == "darwin":
+            import glob
+            return glob.glob("/dev/cu.usbserial*") + glob.glob("/dev/cu.usbmodem*") or ["/dev/cu.usbserial-0"]
+        else:
             return ["COM1", "COM2", "COM3"]
 
     def connect(self, port: str, baudrate: int = 115200, simulation_mode: bool = False) -> bool:
