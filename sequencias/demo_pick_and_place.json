@@ -1,0 +1,66 @@
+{
+  "name": "Demo Pick and Place",
+  "description": "Sequência demonstrativa: posição home → aproximar peça → pegar → levantar → mover → soltar → retornar",
+  "points": [
+    {
+      "label": "Home",
+      "angles": [0.0, 0.0, 90.0, 0.0, 0.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 1500
+    },
+    {
+      "label": "Aproximar peça",
+      "angles": [30.0, -15.0, 60.0, 0.0, 20.0, 0.0],
+      "gripper": 100.0,
+      "delay_ms": 1200
+    },
+    {
+      "label": "Descer para pegar",
+      "angles": [30.0, -30.0, 45.0, 0.0, 30.0, 0.0],
+      "gripper": 100.0,
+      "delay_ms": 1000
+    },
+    {
+      "label": "Fechar garra (pegar)",
+      "angles": [30.0, -30.0, 45.0, 0.0, 30.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 800
+    },
+    {
+      "label": "Levantar peça",
+      "angles": [30.0, -10.0, 70.0, 0.0, 15.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 1000
+    },
+    {
+      "label": "Girar para destino",
+      "angles": [-45.0, -10.0, 70.0, 0.0, 15.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 1500
+    },
+    {
+      "label": "Descer no destino",
+      "angles": [-45.0, -25.0, 50.0, 0.0, 25.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 1000
+    },
+    {
+      "label": "Abrir garra (soltar)",
+      "angles": [-45.0, -25.0, 50.0, 0.0, 25.0, 0.0],
+      "gripper": 100.0,
+      "delay_ms": 800
+    },
+    {
+      "label": "Recuar",
+      "angles": [-45.0, -5.0, 75.0, 0.0, 10.0, 0.0],
+      "gripper": 100.0,
+      "delay_ms": 1000
+    },
+    {
+      "label": "Voltar Home",
+      "angles": [0.0, 0.0, 90.0, 0.0, 0.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 1500
+    }
+  ]
+}

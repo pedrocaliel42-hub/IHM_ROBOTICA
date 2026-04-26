@@ -1,0 +1,48 @@
+{
+  "name": "Demo Wave (Acenar)",
+  "description": "Sequência demonstrativa: robô acena usando o punho",
+  "points": [
+    {
+      "label": "Posição inicial",
+      "angles": [0.0, 0.0, 90.0, 0.0, 0.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 1000
+    },
+    {
+      "label": "Levantar braço",
+      "angles": [0.0, 20.0, 45.0, 0.0, -30.0, 0.0],
+      "gripper": 100.0,
+      "delay_ms": 800
+    },
+    {
+      "label": "Aceno esquerda",
+      "angles": [0.0, 20.0, 45.0, -40.0, -30.0, 0.0],
+      "gripper": 100.0,
+      "delay_ms": 500
+    },
+    {
+      "label": "Aceno direita",
+      "angles": [0.0, 20.0, 45.0, 40.0, -30.0, 0.0],
+      "gripper": 100.0,
+      "delay_ms": 500
+    },
+    {
+      "label": "Aceno esquerda 2",
+      "angles": [0.0, 20.0, 45.0, -40.0, -30.0, 0.0],
+      "gripper": 100.0,
+      "delay_ms": 500
+    },
+    {
+      "label": "Aceno direita 2",
+      "angles": [0.0, 20.0, 45.0, 40.0, -30.0, 0.0],
+      "gripper": 100.0,
+      "delay_ms": 500
+    },
+    {
+      "label": "Voltar Home",
+      "angles": [0.0, 0.0, 90.0, 0.0, 0.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 1200
+    }
+  ]
+}

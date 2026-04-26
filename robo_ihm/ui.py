@@ -1,0 +1,1246 @@
+"""ui.py — Interface PyQt6 para IHM do Braço Robótico 6DOF."""
+
+import io
+import math
+import time
+
+from PIL import Image, ImageDraw
+
+from PyQt6.QtWidgets import (
+    QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
+    QPushButton, QComboBox, QLabel, QFrame, QStatusBar,
+    QGroupBox, QGridLayout, QTabWidget, QLineEdit,
+    QTableWidget, QTableWidgetItem, QProgressBar, QHeaderView,
+    QFileDialog, QMessageBox, QTextEdit, QCheckBox,
+)
+from PyQt6.QtCore import Qt, QSize, QTimer, QThread, pyqtSignal
+from PyQt6.QtGui import QFont, QColor, QPixmap, QDoubleValidator
+
+from .serial_comm import SerialManager
+from .serial_worker import SerialWorker
+from .robot_config import ROBOT_CONFIG
+from .kinematics import RobotKinematics
+
+try:
+    from .robot_3d_widget import Robot3DWidget
+    HAS_3D = True
+except ImportError:
+    HAS_3D = False
+
+# =============================================================================
+# CORES
+# =============================================================================
+C_BG = "#1e1e1e"
+C_PANEL = "#2d2d30"
+C_BORDER = "#3f3f46"
+C_TEXT = "#e4e4e7"
+C_LABEL = "#4ec9b0"
+C_TITLE = "#9cdcfe"
+C_BLUE = "#007acc"
+C_GREEN = "#28a745"
+C_YELLOW = "#ffc107"
+C_RED = "#dc3545"
+C_GRAY = "#555555"
+C_LED_OFF = "#555555"
+C_LED_ON = "#00ff00"
+
+DARK_STYLESHEET = f"""
+    QMainWindow, QWidget {{
+        background-color: {C_BG};
+        color: {C_TEXT};
+        font-family: Segoe UI, sans-serif;
+        font-size: 13px;
+    }}
+    QFrame#top_bar {{
+        background-color: {C_PANEL};
+        border-bottom: 1px solid {C_BORDER};
+    }}
+    QLabel {{
+        color: {C_TEXT};
+    }}
+    QComboBox {{
+        background-color: {C_PANEL};
+        color: {C_TEXT};
+        border: 1px solid {C_BORDER};
+        border-radius: 4px;
+        padding: 4px 8px;
+        min-width: 80px;
+    }}
+    QComboBox::drop-down {{
+        border: none;
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {C_PANEL};
+        color: {C_TEXT};
+        selection-background-color: {C_BLUE};
+    }}
+    QPushButton {{
+        border: 1px solid #ffffff30;
+        border-radius: 6px;
+        padding: 6px 16px;
+        font-weight: bold;
+        font-size: 12px;
+    }}
+    QPushButton:hover {{
+        border: 1px solid #ffffff60;
+    }}
+    QPushButton:pressed {{
+        border: 2px solid white;
+    }}
+    QStatusBar {{
+        background-color: {C_PANEL};
+        color: {C_TEXT};
+        font-size: 11px;
+    }}
+"""
+
+
+# =============================================================================
+# HELPERS
+# =============================================================================
+def _make_btn(text: str, bg: str, fg: str = "white") -> QPushButton:
+    btn = QPushButton(text)
+    btn.setStyleSheet(f"background-color: {bg}; color: {fg};")
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    return btn
+
+
+# =============================================================================
+# JANELA PRINCIPAL
+# =============================================================================
+class RobotIHMWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("IHM - Braço Robótico 6 DoF")
+        self.setMinimumSize(QSize(900, 600))
+        self.resize(1280, 800)
+        self.setStyleSheet(DARK_STYLESHEET)
+
+        self.serial_worker = SerialWorker()
+        self.serial_worker.state_updated.connect(self._on_state_update)
+        self.serial_worker.log_message.connect(self.add_log)
+        self.serial_worker.error_occurred.connect(self._on_error)
+        self._esp_responded = False
+        self._last_3d_update = 0.0  # throttle para 3D
+
+        self.config = ROBOT_CONFIG
+        self.dh_params = self.config["dh_params"]
+        self.num_joints = self.config["num_joints"]
+        self.kinematics = RobotKinematics()
+        self.home_position = self.config["home_position"]
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        # --- Top Bar ---
+        main_layout.addWidget(self._build_top_bar())
+
+        # --- Main area: left panel + placeholder for right panel ---
+        self.main_split = QHBoxLayout()
+        self.main_split.setSpacing(0)
+        self.main_split.setContentsMargins(0, 0, 0, 0)
+        self.main_split.addWidget(self._build_left_panel(), stretch=0)
+
+        self.tabs = self._build_tabs()
+        self.main_split.addWidget(self.tabs, stretch=1)
+
+        main_layout.addLayout(self.main_split, stretch=1)
+
+        # --- Log Panel ---
+        main_layout.addWidget(self._build_log_panel())
+
+        # --- Status Bar ---
+        self.statusBar().showMessage("Pronto")
+
+    # =========================================================================
+    # TOP BAR
+    # =========================================================================
+    def _build_top_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("top_bar")
+        bar.setFixedHeight(50)
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(10, 5, 10, 5)
+
+        # LED
+        self.led = QLabel()
+        self.led.setFixedSize(15, 15)
+        self.led.setStyleSheet(
+            f"background-color: {C_LED_OFF}; border-radius: 7px;"
+        )
+        layout.addWidget(self.led)
+
+        # Status
+        self.status_label = QLabel("Status: DESCONECTADO")
+        layout.addWidget(self.status_label)
+
+        layout.addStretch()
+
+        # Dropdown Porta
+        self.dd_port = QComboBox()
+        ports = SerialManager.list_ports()
+        self.dd_port.addItems(ports if ports else ["COM1"])
+        layout.addWidget(self.dd_port)
+
+        # Dropdown Baud
+        self.dd_baud = QComboBox()
+        self.dd_baud.addItems(["9600", "19200", "38400", "57600", "115200"])
+        self.dd_baud.setCurrentText("115200")
+        layout.addWidget(self.dd_baud)
+
+        # Modo Teste
+        self.chk_test = QCheckBox("MODO TESTE")
+        self.chk_test.setStyleSheet(f"color: {C_YELLOW}; font-size: 11px; font-weight: bold;")
+        layout.addWidget(self.chk_test)
+
+        # Botões
+        self.btn_connect = _make_btn("CONECTAR", C_BLUE)
+        self.btn_connect.setToolTip("Conectar/desconectar porta serial")
+        self.btn_connect.clicked.connect(self._on_connect)
+        layout.addWidget(self.btn_connect)
+
+        btn_start = _make_btn("START", C_GREEN)
+        btn_start.setToolTip("Inicia operação do robô")
+        btn_start.clicked.connect(self._on_start)
+        layout.addWidget(btn_start)
+
+        btn_stop = _make_btn("STOP", C_YELLOW, fg="black")
+        btn_stop.setToolTip("Para operação com segurança")
+        btn_stop.clicked.connect(self._on_stop)
+        layout.addWidget(btn_stop)
+
+        btn_estop = _make_btn("E-STOP", C_RED)
+        btn_estop.setToolTip("PARADA DE EMERGÊNCIA — para tudo imediatamente")
+        btn_estop.clicked.connect(self._on_estop)
+        layout.addWidget(btn_estop)
+
+        return bar
+
+    # =========================================================================
+    # PAINEL ESQUERDO (Fase 4.3 + 4.4)
+    # =========================================================================
+    def _build_left_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setFixedWidth(400)
+        panel.setStyleSheet(
+            f"""
+            QFrame#left_panel {{
+                background-color: {C_PANEL};
+                border-right: 1px solid {C_BORDER};
+            }}
+            QGroupBox {{
+                color: {C_TITLE};
+                font-weight: bold;
+                font-size: 13px;
+                border: 1px solid {C_BORDER};
+                border-radius: 4px;
+                margin-top: 8px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                padding-left: 8px;
+                padding-right: 8px;
+            }}
+            QGroupBox::title {{
+                subcontrol-origin: margin;
+                left: 6px;
+                top: -2px;
+            }}
+            QLabel {{
+                color: {C_TEXT};
+                font-size: 12px;
+            }}
+            QLabel.label_title {{
+                color: {C_LABEL};
+                font-size: 12px;
+                font-weight: bold;
+                min-width: 60px;
+            }}
+            QLabel.value_label {{
+                color: {C_TEXT};
+                font-size: 12px;
+                min-width: 90px;
+            }}
+            QLabel.gripper_open {{
+                color: {C_GREEN};
+                font-weight: bold;
+            }}
+            QLabel.gripper_closed {{
+                color: {C_GRAY};
+            }}
+            """
+        )
+        panel.setObjectName("left_panel")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        # --- Visualização 3D / 2D ---
+        viz_container = QFrame()
+        viz_layout = QVBoxLayout(viz_container)
+        viz_layout.setContentsMargins(0, 0, 0, 0)
+        viz_layout.setSpacing(4)
+
+        self._use_3d = HAS_3D
+        if self._use_3d:
+            viz_title = QLabel("Visualização 3D")
+            viz_title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 13px;")
+            viz_layout.addWidget(viz_title)
+
+            self.widget_3d = Robot3DWidget(parent=self)
+            self.widget_3d.setMinimumSize(380, 320)
+            viz_layout.addWidget(self.widget_3d)
+
+            # Botões de controle da câmera
+            cam_row = QHBoxLayout()
+            cam_row.setSpacing(4)
+            btn_iso = QPushButton("ISO")
+            btn_iso.setFixedHeight(22)
+            btn_iso.setStyleSheet(f"background-color: {C_PANEL}; color: {C_TEXT}; border: 1px solid {C_BORDER}; font-size: 10px; padding: 2px 6px;")
+            btn_iso.clicked.connect(self.widget_3d.reset_camera_iso)
+            btn_front = QPushButton("FRENTE")
+            btn_front.setFixedHeight(22)
+            btn_front.setStyleSheet(btn_iso.styleSheet())
+            btn_front.clicked.connect(self.widget_3d.set_view_front)
+            btn_side = QPushButton("LADO")
+            btn_side.setFixedHeight(22)
+            btn_side.setStyleSheet(btn_iso.styleSheet())
+            btn_side.clicked.connect(self.widget_3d.set_view_side)
+            btn_top = QPushButton("TOPO")
+            btn_top.setFixedHeight(22)
+            btn_top.setStyleSheet(btn_iso.styleSheet())
+            btn_top.clicked.connect(self.widget_3d.set_view_top)
+            cam_row.addWidget(btn_iso)
+            cam_row.addWidget(btn_front)
+            cam_row.addWidget(btn_side)
+            cam_row.addWidget(btn_top)
+            cam_row.addStretch()
+            viz_layout.addLayout(cam_row)
+
+            # Toggles (trail, labels, envelope)
+            toggle_row = QHBoxLayout()
+            toggle_row.setSpacing(8)
+            chk_style = f"color: {C_TEXT}; font-size: 10px;"
+            chk_anim = QCheckBox("Animar")
+            chk_anim.setChecked(False)
+            chk_anim.setStyleSheet(chk_style)
+            chk_anim.setToolTip("Transição suave entre poses (mais bonito, mais pesado)")
+            chk_anim.toggled.connect(self.widget_3d.toggle_animation)
+            chk_trail = QCheckBox("Trail")
+            chk_trail.setChecked(True)
+            chk_trail.setStyleSheet(chk_style)
+            chk_trail.toggled.connect(self.widget_3d.toggle_trail)
+            chk_labels = QCheckBox("Labels")
+            chk_labels.setChecked(False)
+            chk_labels.setStyleSheet(chk_style)
+            chk_labels.toggled.connect(self.widget_3d.toggle_labels)
+            chk_env = QCheckBox("Envelope")
+            chk_env.setChecked(False)
+            chk_env.setStyleSheet(chk_style)
+            chk_env.toggled.connect(self.widget_3d.toggle_envelope)
+            btn_clear_trail = QPushButton("Limpar Trail")
+            btn_clear_trail.setFixedHeight(20)
+            btn_clear_trail.setStyleSheet(btn_iso.styleSheet())
+            btn_clear_trail.clicked.connect(self.widget_3d.clear_trail)
+            toggle_row.addWidget(chk_anim)
+            toggle_row.addWidget(chk_trail)
+            toggle_row.addWidget(chk_labels)
+            toggle_row.addWidget(chk_env)
+            toggle_row.addWidget(btn_clear_trail)
+            toggle_row.addStretch()
+            viz_layout.addLayout(toggle_row)
+
+            self.img_label = None  # não usado no modo 3D
+        else:
+            viz_title = QLabel("Visualização 2D (X-Z)")
+            viz_title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 13px;")
+            viz_layout.addWidget(viz_title)
+
+            self.img_label = QLabel()
+            self.img_label.setFixedSize(380, 230)
+            self.img_label.setStyleSheet(f"background-color: {C_BG}; border: 1px solid {C_BORDER};")
+            self.img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._update_robot_image(self.home_position)
+            viz_layout.addWidget(self.img_label)
+            self.widget_3d = None
+
+        layout.addWidget(viz_container)
+
+        # --- Pose Atual ---
+        pose_group = QGroupBox("Pose Atual (mm / °)")
+        pose_layout = QGridLayout(pose_group)
+        pose_layout.setSpacing(4)
+        self.pose_labels = {}
+        pose_keys = [("X", "mm"), ("Y", "mm"), ("Z", "mm"),
+                     ("Pitch", "°"), ("Roll", "°"), ("Yaw", "°")]
+        for i, (k, u) in enumerate(pose_keys):
+            lbl = QLabel(f"{k}:")
+            lbl.setProperty("class", "label_title")
+            lbl.setStyleSheet(f"color: {C_LABEL}; font-weight: bold; min-width: 50px;")
+            val = QLabel("0.0")
+            val.setStyleSheet(f"color: {C_TEXT}; min-width: 80px;")
+            uni = QLabel(u)
+            uni.setStyleSheet(f"color: #888888; font-size: 11px;")
+            self.pose_labels[k] = val
+            pose_layout.addWidget(lbl, i // 2, (i % 2) * 3)
+            pose_layout.addWidget(val, i // 2, (i % 2) * 3 + 1)
+            pose_layout.addWidget(uni, i // 2, (i % 2) * 3 + 2)
+        layout.addWidget(pose_group)
+
+        # --- Ângulos Atuais ---
+        angles_group = QGroupBox("Ângulos Atuais")
+        angles_layout = QGridLayout(angles_group)
+        angles_layout.setSpacing(4)
+        self.angle_labels = []
+        for i, j in enumerate(self.dh_params):
+            lbl = QLabel(f"q{i+1} - {j['name']}:")
+            lbl.setStyleSheet(f"color: {C_LABEL}; font-weight: bold; min-width: 100px;")
+            val = QLabel("0.0°")
+            val.setStyleSheet(f"color: {C_TEXT}; min-width: 70px;")
+            self.angle_labels.append(val)
+            angles_layout.addWidget(lbl, i // 2, (i % 2) * 2)
+            angles_layout.addWidget(val, i // 2, (i % 2) * 2 + 1)
+        layout.addWidget(angles_group)
+
+        # --- Garra ---
+        gripper_container = QHBoxLayout()
+        gripper_lbl = QLabel("Garra:")
+        gripper_lbl.setStyleSheet(f"color: {C_LABEL}; font-weight: bold; min-width: 50px;")
+        self.gripper_status = QLabel("FECHADA")
+        self.gripper_status.setStyleSheet(f"color: {C_GRAY};")
+        gripper_container.addWidget(gripper_lbl)
+        gripper_container.addWidget(self.gripper_status)
+        gripper_container.addStretch()
+        layout.addLayout(gripper_container)
+
+        layout.addStretch()
+        return panel
+
+    # =========================================================================
+    # GERAÇÃO IMAGEM 2D (Fase 4.4)
+    # =========================================================================
+    def _generate_robot_image(self, joints_deg: list = None) -> QPixmap:
+        if joints_deg is None:
+            joints_deg = self.home_position
+
+        W, H = 380, 230
+        img = Image.new("RGB", (W, H), C_BG)
+        draw = ImageDraw.Draw(img)
+
+        positions = self.kinematics.get_joint_positions(joints_deg)
+        xs = [p[0] for p in positions]
+        zs = [p[2] for p in positions]
+        x_min, x_max = min(xs), max(xs)
+        z_min, z_max = min(zs), max(zs)
+        x_range = max(x_max - x_min, 1.0)
+        z_range = max(z_max - z_min, 1.0)
+        margin = 30
+        scale = min((W - 2 * margin) / x_range, (H - 2 * margin) / z_range)
+        ox, oz = margin + (W - 2 * margin - x_range * scale) / 2, H - margin - (H - 2 * margin - z_range * scale) / 2
+
+        def proj(p):
+            return (ox + (p[0] - x_min) * scale, oz - (p[2] - z_min) * scale)
+
+        pts = [proj(p) for p in positions]
+
+        # Base
+        bx0, bz0 = pts[0]
+        draw.rectangle(
+            [(bx0 - 12, bz0 - 5), (bx0 + 12, bz0 + 15)],
+            fill="#444444", outline="#666666", width=2
+        )
+
+        # Elos
+        for i in range(1, len(pts)):
+            c = C_BLUE if i % 2 == 1 else C_GREEN
+            draw.line([pts[i-1], pts[i]], fill=c, width=3)
+
+        # Juntas
+        for i, pt in enumerate(pts):
+            r = 6 if i == 0 or i == len(pts) - 1 else 4
+            fc = C_RED if i == len(pts) - 1 else C_TEXT
+            draw.ellipse([(pt[0] - r, pt[1] - r), (pt[0] + r, pt[1] + r)], fill=fc, outline=C_BG, width=2)
+
+        draw.text((8, 8), "Vista Lateral (X-Z)", fill=C_TITLE)
+
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        pix = QPixmap()
+        pix.loadFromData(buf.getvalue())
+        return pix
+
+    def _update_robot_image(self, joints_deg: list = None, gripper: float = 0.0):
+        if self._use_3d and self.widget_3d is not None:
+            if joints_deg is None:
+                joints_deg = self.home_position
+            self.widget_3d.update_pose(joints_deg, gripper)
+        elif self.img_label is not None:
+            pix = self._generate_robot_image(joints_deg)
+            self.img_label.setPixmap(pix)
+
+    # =========================================================================
+    # TABS (Fase 4d)
+    # =========================================================================
+    def _build_tabs(self) -> QTabWidget:
+        tabs = QTabWidget()
+        tabs.setStyleSheet(f"""
+            QTabWidget::pane {{
+                border: 1px solid {C_BORDER};
+                background-color: {C_PANEL};
+            }}
+            QTabBar::tab {{
+                background-color: {C_PANEL};
+                color: #888888;
+                border: 1px solid {C_BORDER};
+                padding: 8px 16px;
+                font-size: 12px;
+                font-weight: bold;
+            }}
+            QTabBar::tab:selected {{
+                background-color: {C_BG};
+                color: {C_TEXT};
+                border-bottom: 2px solid {C_BLUE};
+            }}
+            QTabBar::tab:hover {{
+                color: {C_TEXT};
+            }}
+            QLineEdit {{
+                background-color: {C_BG};
+                color: {C_TEXT};
+                border: 1px solid {C_BORDER};
+                border-radius: 4px;
+                padding: 4px 8px;
+                min-width: 60px;
+            }}
+        """)
+        tabs.addTab(self._build_tab_joints(), "JUNTAS")
+        tabs.addTab(self._build_tab_fk(), "DIRETA (FK)")
+        tabs.addTab(self._build_tab_ik(), "INVERSA (IK)")
+        tabs.addTab(self._build_tab_sequence(), "SEQUENCIAMENTO")
+        return tabs
+
+    def _build_tab_joints(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QLabel("Controle Individual das Juntas")
+        title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 14px;")
+        layout.addWidget(title)
+
+        self.joint_inputs = []
+        for i, j in enumerate(self.dh_params):
+            row = QHBoxLayout()
+            name = QLabel(f"Eixo {i+1} - {j['name']}:")
+            name.setStyleSheet(f"color: {C_TEXT}; font-size: 13px; min-width: 140px;")
+            range_lbl = QLabel(f"[{j['min']}° a {j['max']}°]")
+            range_lbl.setStyleSheet(f"color: #888888; font-size: 11px; min-width: 100px;")
+            inp = QLineEdit(str(j['home']))
+            inp.setAlignment(Qt.AlignmentFlag.AlignRight)
+            inp.setStyleSheet(f"background-color: {C_BG}; color: {C_TEXT}; border: 1px solid {C_BORDER}; border-radius: 4px; padding: 4px;")
+            inp.setFixedWidth(90)
+            inp.setValidator(QDoubleValidator(-9999.0, 9999.0, 2))
+            self.joint_inputs.append(inp)
+            row.addWidget(name)
+            row.addWidget(range_lbl)
+            row.addWidget(inp)
+            row.addWidget(QLabel("°"))
+            row.addStretch()
+            layout.addLayout(row)
+
+        # Divider
+        div = QFrame()
+        div.setStyleSheet(f"background-color: {C_BORDER}; max-height: 1px;")
+        layout.addWidget(div)
+
+        # Garra
+        gripper_title = QLabel("Controle da Garra")
+        gripper_title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 13px;")
+        layout.addWidget(gripper_title)
+
+        gripper_row = QHBoxLayout()
+        gripper_row.addWidget(QLabel("Posição:"))
+        self.gripper_input = QLineEdit("0")
+        self.gripper_input.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.gripper_input.setFixedWidth(90)
+        self.gripper_input.setValidator(QDoubleValidator(0.0, 100.0, 1))
+        gripper_row.addWidget(self.gripper_input)
+        gripper_row.addWidget(QLabel("%"))
+        gripper_row.addStretch()
+        layout.addLayout(gripper_row)
+
+        gripper_btns = QHBoxLayout()
+        btn_open = _make_btn("ABRIR GARRA", C_GREEN)
+        btn_open.clicked.connect(lambda: self.gripper_input.setText("100"))
+        btn_close = _make_btn("FECHAR GARRA", C_GRAY)
+        btn_close.clicked.connect(lambda: self.gripper_input.setText("0"))
+        gripper_btns.addWidget(btn_open)
+        gripper_btns.addWidget(btn_close)
+        gripper_btns.addStretch()
+        layout.addLayout(gripper_btns)
+
+        # Divider
+        div2 = QFrame()
+        div2.setStyleSheet(f"background-color: {C_BORDER}; max-height: 1px;")
+        layout.addWidget(div2)
+
+        # Action buttons
+        action_row = QHBoxLayout()
+        btn_send = _make_btn("ENVIAR ÂNGULOS", C_BLUE)
+        btn_send.clicked.connect(self._on_joints_send)
+        btn_home = _make_btn("POSIÇÃO HOME", C_GRAY)
+        btn_home.clicked.connect(self._on_home_click)
+        action_row.addWidget(btn_send)
+        action_row.addWidget(btn_home)
+        action_row.addStretch()
+        layout.addLayout(action_row)
+
+        layout.addStretch()
+        return tab
+
+    def _build_tab_fk(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QLabel("Cinemática Direta (FK)")
+        title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 14px;")
+        layout.addWidget(title)
+
+        subtitle = QLabel("Insira os 6 ângulos das juntas para calcular a pose do efetuador.")
+        subtitle.setStyleSheet("color: #888888; font-size: 11px;")
+        layout.addWidget(subtitle)
+
+        self.fk_inputs = []
+        for i, j in enumerate(self.dh_params):
+            row = QHBoxLayout()
+            name = QLabel(f"q{i+1} - {j['name']}:")
+            name.setStyleSheet(f"color: {C_TEXT}; font-size: 13px; min-width: 140px;")
+            range_lbl = QLabel(f"[{j['min']}° a {j['max']}°]")
+            range_lbl.setStyleSheet(f"color: #888888; font-size: 11px; min-width: 100px;")
+            inp = QLineEdit(str(j['home']))
+            inp.setAlignment(Qt.AlignmentFlag.AlignRight)
+            inp.setFixedWidth(90)
+            inp.setValidator(QDoubleValidator(-9999.0, 9999.0, 2))
+            self.fk_inputs.append(inp)
+            row.addWidget(name)
+            row.addWidget(range_lbl)
+            row.addWidget(inp)
+            row.addWidget(QLabel("°"))
+            row.addStretch()
+            layout.addLayout(row)
+
+        btns = QHBoxLayout()
+        btn_calc = _make_btn("CALCULAR POSE", C_BLUE)
+        btn_calc.clicked.connect(self._on_fk_calc)
+        btn_send = _make_btn("ENVIAR PARA ROBÔ", C_GREEN)
+        btn_send.clicked.connect(self._on_fk_send)
+        btns.addWidget(btn_calc)
+        btns.addWidget(btn_send)
+        btns.addStretch()
+        layout.addLayout(btns)
+
+        div = QFrame()
+        div.setStyleSheet(f"background-color: {C_BORDER}; max-height: 1px;")
+        layout.addWidget(div)
+
+        res_title = QLabel("Resultado — Pose do Efetuador")
+        res_title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 13px;")
+        layout.addWidget(res_title)
+
+        self.fk_results = {}
+        res_grid = QGridLayout()
+        res_grid.setSpacing(4)
+        for i, (k, u) in enumerate([("X", "mm"), ("Y", "mm"), ("Z", "mm"),
+                                    ("Pitch", "°"), ("Roll", "°"), ("Yaw", "°")]):
+            lbl = QLabel(f"{k}:")
+            lbl.setStyleSheet(f"color: {C_LABEL}; font-weight: bold; min-width: 50px;")
+            val = QLabel("---")
+            val.setStyleSheet(f"color: {C_TEXT}; min-width: 80px;")
+            uni = QLabel(u)
+            uni.setStyleSheet("color: #888888; font-size: 11px;")
+            self.fk_results[k] = val
+            res_grid.addWidget(lbl, i // 2, (i % 2) * 3)
+            res_grid.addWidget(val, i // 2, (i % 2) * 3 + 1)
+            res_grid.addWidget(uni, i // 2, (i % 2) * 3 + 2)
+        layout.addLayout(res_grid)
+        layout.addStretch()
+        return tab
+
+    def _build_tab_ik(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QLabel("Cinemática Inversa (IK)")
+        title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 14px;")
+        layout.addWidget(title)
+
+        subtitle = QLabel("Insira coordenadas e orientação desejada do efetuador.")
+        subtitle.setStyleSheet("color: #888888; font-size: 11px;")
+        layout.addWidget(subtitle)
+
+        self.ik_inputs = {}
+        ik_defaults = self.config.get("ik_defaults", {})
+        ik_limits = self.config.get("cartesian_limits", {})
+        ik_fields = [
+            ("X", "mm", ik_defaults.get("x", 120.0), ik_limits.get("x", (-500, 800))),
+            ("Y", "mm", ik_defaults.get("y", 50.0), ik_limits.get("y", (-500, 500))),
+            ("Z", "mm", ik_defaults.get("z", 300.0), ik_limits.get("z", (0, 800))),
+            ("Pitch", "°", ik_defaults.get("pitch", 0.0), ik_limits.get("pitch", (-180, 180))),
+            ("Roll", "°", ik_defaults.get("roll", 0.0), ik_limits.get("roll", (-180, 180))),
+            ("Yaw", "°", ik_defaults.get("yaw", 0.0), ik_limits.get("yaw", (-180, 180))),
+        ]
+        for i, (k, u, default, (lo, hi)) in enumerate(ik_fields):
+            row = QHBoxLayout()
+            name = QLabel(f"{k}:")
+            name.setStyleSheet(f"color: {C_TEXT}; font-size: 13px; min-width: 80px;")
+            range_lbl = QLabel(f"[{lo} a {hi}]")
+            range_lbl.setStyleSheet(f"color: #888888; font-size: 11px; min-width: 120px;")
+            inp = QLineEdit(str(default))
+            inp.setAlignment(Qt.AlignmentFlag.AlignRight)
+            inp.setFixedWidth(90)
+            inp.setValidator(QDoubleValidator(-9999.0, 9999.0, 2))
+            self.ik_inputs[k] = inp
+            row.addWidget(name)
+            row.addWidget(range_lbl)
+            row.addWidget(inp)
+            row.addWidget(QLabel(u))
+            row.addStretch()
+            layout.addLayout(row)
+
+        btns = QHBoxLayout()
+        btn_calc = _make_btn("CALCULAR ÂNGULOS", C_BLUE)
+        btn_calc.clicked.connect(self._on_ik_calc)
+        btn_send = _make_btn("ENVIAR PARA ROBÔ", C_GREEN)
+        btn_send.clicked.connect(self._on_ik_send)
+        btns.addWidget(btn_calc)
+        btns.addWidget(btn_send)
+        btns.addStretch()
+        layout.addLayout(btns)
+
+        div = QFrame()
+        div.setStyleSheet(f"background-color: {C_BORDER}; max-height: 1px;")
+        layout.addWidget(div)
+
+        res_title = QLabel("Resultado — Ângulos das Juntas")
+        res_title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 13px;")
+        layout.addWidget(res_title)
+
+        self.ik_results = []
+        res_grid = QGridLayout()
+        res_grid.setSpacing(4)
+        for i, j in enumerate(self.dh_params):
+            lbl = QLabel(f"q{i+1} - {j['name']}:")
+            lbl.setStyleSheet(f"color: {C_LABEL}; font-weight: bold; min-width: 110px;")
+            val = QLabel("---")
+            val.setStyleSheet(f"color: {C_TEXT}; min-width: 70px;")
+            self.ik_results.append(val)
+            res_grid.addWidget(lbl, i // 2, (i % 2) * 2)
+            res_grid.addWidget(val, i // 2, (i % 2) * 2 + 1)
+        layout.addLayout(res_grid)
+        layout.addStretch()
+        return tab
+
+    def _build_tab_sequence(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QLabel("Sequenciamento / Trajetórias")
+        title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 14px;")
+        layout.addWidget(title)
+
+        subtitle = QLabel("Adicione pontos e execute sequências de movimento.")
+        subtitle.setStyleSheet("color: #888888; font-size: 11px;")
+        layout.addWidget(subtitle)
+
+        # Tabela
+        self.seq_table = QTableWidget(0, 9)
+        self.seq_table.setHorizontalHeaderLabels(
+            ["#", "q1", "q2", "q3", "q4", "q5", "q6", "Garra", "Delay(ms)"]
+        )
+        self.seq_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.seq_table.setStyleSheet(f"""
+            QTableWidget {{
+                background-color: {C_BG};
+                color: {C_TEXT};
+                border: 1px solid {C_BORDER};
+                gridline-color: {C_BORDER};
+            }}
+            QHeaderView::section {{
+                background-color: {C_PANEL};
+                color: {C_TITLE};
+                padding: 4px;
+                border: 1px solid {C_BORDER};
+            }}
+        """)
+        self.seq_table.setMaximumHeight(250)
+        layout.addWidget(self.seq_table)
+
+        # Progress bar e status
+        prog_row = QHBoxLayout()
+        self.seq_progress = QProgressBar()
+        self.seq_progress.setStyleSheet(f"""
+            QProgressBar {{
+                border: 1px solid {C_BORDER};
+                background-color: {C_BG};
+                color: {C_TEXT};
+                text-align: center;
+            }}
+            QProgressBar::chunk {{
+                background-color: {C_BLUE};
+            }}
+        """)
+        self.seq_progress.setMaximum(100)
+        self.seq_status = QLabel("Pronto")
+        self.seq_status.setStyleSheet(f"color: {C_TEXT}; font-size: 11px;")
+        prog_row.addWidget(self.seq_progress, stretch=1)
+        prog_row.addWidget(self.seq_status)
+        layout.addLayout(prog_row)
+
+        # Botões
+        btn_row1 = QHBoxLayout()
+        btn_add = _make_btn("ADICIONAR PONTO", C_BLUE)
+        btn_add.clicked.connect(self._on_seq_add)
+        btn_remove = _make_btn("REMOVER PONTO", C_RED)
+        btn_remove.clicked.connect(self._on_seq_remove)
+        btn_up = _make_btn("↑ MOVER CIMA", C_GRAY)
+        btn_up.clicked.connect(self._on_seq_move_up)
+        btn_down = _make_btn("↓ MOVER BAIXO", C_GRAY)
+        btn_down.clicked.connect(self._on_seq_move_down)
+        btn_row1.addWidget(btn_add)
+        btn_row1.addWidget(btn_remove)
+        btn_row1.addWidget(btn_up)
+        btn_row1.addWidget(btn_down)
+        btn_row1.addStretch()
+        layout.addLayout(btn_row1)
+
+        btn_row2 = QHBoxLayout()
+        btn_exec = _make_btn("▶ EXECUTAR", C_GREEN)
+        btn_exec.clicked.connect(self._on_seq_execute)
+        btn_stop_seq = _make_btn("■ PARAR", C_RED)
+        btn_stop_seq.clicked.connect(self._on_seq_stop)
+        btn_save = _make_btn("💾 SALVAR", C_GRAY)
+        btn_save.clicked.connect(self._on_seq_save)
+        btn_load = _make_btn("📂 CARREGAR", C_GRAY)
+        btn_load.clicked.connect(self._on_seq_load)
+        btn_clear = _make_btn("🗑 LIMPAR", C_GRAY)
+        btn_clear.clicked.connect(self._on_seq_clear)
+        btn_row2.addWidget(btn_exec)
+        btn_row2.addWidget(btn_stop_seq)
+        btn_row2.addWidget(btn_save)
+        btn_row2.addWidget(btn_load)
+        btn_row2.addWidget(btn_clear)
+        btn_row2.addStretch()
+        layout.addLayout(btn_row2)
+
+        layout.addStretch()
+        return tab
+
+    # =========================================================================
+    # LOG PANEL (Fase 4h)
+    # =========================================================================
+    def _build_log_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setFixedHeight(180)
+        panel.setStyleSheet(f"""
+            QFrame {{
+                background-color: {C_BG};
+                border-top: 1px solid {C_BORDER};
+            }}
+        """)
+        layout = QHBoxLayout(panel)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        # Header
+        header = QVBoxLayout()
+        header_lbl = QLabel("Terminal Serial / Logs")
+        header_lbl.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 12px;")
+        header.addWidget(header_lbl)
+        header.addStretch()
+
+        btn_clear = _make_btn("🗑", C_GRAY)
+        btn_clear.setFixedSize(30, 28)
+        btn_clear.clicked.connect(self._on_log_clear)
+        header.addWidget(btn_clear)
+        layout.addLayout(header)
+
+        # Log text
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.setStyleSheet(f"""
+            QTextEdit {{
+                background-color: #000000;
+                color: {C_TEXT};
+                border: 1px solid {C_BORDER};
+                font-family: Consolas, monospace;
+                font-size: 11px;
+            }}
+        """)
+        self.log_text.document().setMaximumBlockCount(200)
+        layout.addWidget(self.log_text, stretch=1)
+        return panel
+
+    def add_log(self, tipo: str, msg: str):
+        """Adiciona entrada colorida ao log. Tipos: SYS, TX, RX, ERR."""
+        cores = {"SYS": "#00ff00", "TX": "#00ffff", "RX": "#ffaa00", "ERR": "#ff4444"}
+        cor = cores.get(tipo, C_TEXT)
+        self.log_text.append(f'<span style="color:{cor}">[{tipo}] {msg}</span>')
+        # Detecta resposta do ESP32 (qualquer RX/OK/ERR não-SYS não-TX)
+        if tipo in ("RX", "OK_") or (tipo == "ERR" and not msg.startswith("[TESTE]")):
+            self._esp_responded = True
+        # trunca para 150 blocos se exceder 200
+        if self.log_text.document().blockCount() > 150:
+            cursor = self.log_text.textCursor()
+            cursor.movePosition(cursor.MoveOperation.Start)
+            cursor.select(cursor.SelectionType.BlockUnderCursor)
+            cursor.removeSelectedText()
+
+    def _on_log_clear(self):
+        self.log_text.clear()
+
+    # =========================================================================
+    # CALLBACKS
+    # =========================================================================
+    def _on_home_click(self):
+        """Seta todos os campos de junta para home."""
+        for i, j in enumerate(self.dh_params):
+            self.joint_inputs[i].setText(str(j['home']))
+        self.gripper_input.setText("0")
+        self._update_robot_image(self.home_position, 0.0)
+
+    def _on_fk_calc(self):
+        """Calcula FK a partir dos campos da aba FK."""
+        try:
+            angles = [float(inp.text()) for inp in self.fk_inputs]
+            pos, rot, T = self.kinematics.forward_kinematics(angles)
+            yaw, pitch, roll = self.kinematics.rotation_to_euler_zyx(rot)
+            vals = {"X": pos[0], "Y": pos[1], "Z": pos[2],
+                    "Pitch": pitch, "Roll": roll, "Yaw": yaw}
+            for k, v in vals.items():
+                self.fk_results[k].setText(f"{v:.2f}")
+                self.fk_results[k].setStyleSheet(f"color: {C_TEXT};")
+            self.statusBar().showMessage(f"FK calculado: X={pos[0]:.1f} Y={pos[1]:.1f} Z={pos[2]:.1f}", 3000)
+            self._update_robot_image(angles)
+        except Exception as e:
+            for k in self.fk_results:
+                self.fk_results[k].setText("---")
+                self.fk_results[k].setStyleSheet(f"color: {C_RED};")
+            self.statusBar().showMessage(f"Erro FK: {e}", 3000)
+
+    def _on_fk_send(self):
+        """Envia ângulos da aba FK para o robô."""
+        try:
+            angles = [float(inp.text()) for inp in self.fk_inputs]
+            self.serial_worker.send_angles(angles)
+            self._update_robot_image(angles)
+            self.statusBar().showMessage("Ângulos FK enviados", 2000)
+        except Exception as e:
+            self.statusBar().showMessage(f"Erro ao enviar FK: {e}", 3000)
+
+    def _on_ik_calc(self):
+        """Calcula IK a partir dos campos da aba IK."""
+        try:
+            x = float(self.ik_inputs["X"].text())
+            y = float(self.ik_inputs["Y"].text())
+            z = float(self.ik_inputs["Z"].text())
+            pitch = float(self.ik_inputs["Pitch"].text())
+            roll = float(self.ik_inputs["Roll"].text())
+            yaw = float(self.ik_inputs["Yaw"].text())
+            joints = self.kinematics.inverse_kinematics(x, y, z, yaw, pitch, roll)
+            if joints:
+                for i, v in enumerate(joints):
+                    self.ik_results[i].setText(f"{v:.2f}°")
+                    self.ik_results[i].setStyleSheet(f"color: {C_TEXT};")
+                self.statusBar().showMessage(f"IK OK — envie para o robô", 3000)
+                self._update_robot_image(joints)
+            else:
+                for i in range(self.num_joints):
+                    self.ik_results[i].setText("---")
+                    self.ik_results[i].setStyleSheet(f"color: {C_RED};")
+                self.statusBar().showMessage("IK: Posição fora de alcance", 3000)
+        except Exception as e:
+            for i in range(self.num_joints):
+                self.ik_results[i].setText("---")
+                self.ik_results[i].setStyleSheet(f"color: {C_RED};")
+            self.statusBar().showMessage(f"Erro IK: {e}", 3000)
+
+    def _on_ik_send(self):
+        """Recalcula IK e envia para o robô."""
+        self._on_ik_calc()
+        if self.ik_results[0].text() != "---":
+            try:
+                angles = [float(l.text().replace("°", "")) for l in self.ik_results]
+                self.serial_worker.send_angles(angles)
+                self.statusBar().showMessage("Ângulos IK enviados", 2000)
+            except Exception as e:
+                self.statusBar().showMessage(f"Erro ao enviar IK: {e}", 3000)
+
+    # =========================================================================
+    # SEQUENCIAMENTO CALLBACKS
+    # =========================================================================
+    def _on_seq_add(self):
+        """Adiciona ponto atual (da aba JUNTAS) à tabela."""
+        row = self.seq_table.rowCount()
+        self.seq_table.insertRow(row)
+        vals = [str(row+1)]
+        for inp in self.joint_inputs:
+            vals.append(inp.text())
+        vals.append(self.gripper_input.text())
+        vals.append("1000")  # delay default 1s
+        for c, v in enumerate(vals):
+            item = QTableWidgetItem(v)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+            self.seq_table.setItem(row, c, item)
+        self.seq_status.setText(f"Ponto {row+1} adicionado")
+
+    def _on_seq_remove(self):
+        row = self.seq_table.currentRow()
+        if row >= 0:
+            self.seq_table.removeRow(row)
+            self._seq_renumber()
+            self.seq_status.setText(f"Ponto {row+1} removido")
+
+    def _seq_renumber(self):
+        for r in range(self.seq_table.rowCount()):
+            self.seq_table.item(r, 0).setText(str(r+1))
+
+    def _on_seq_move_up(self):
+        row = self.seq_table.currentRow()
+        if row > 0:
+            self._seq_swap_rows(row, row - 1)
+            self.seq_table.selectRow(row - 1)
+
+    def _on_seq_move_down(self):
+        row = self.seq_table.currentRow()
+        if row >= 0 and row < self.seq_table.rowCount() - 1:
+            self._seq_swap_rows(row, row + 1)
+            self.seq_table.selectRow(row + 1)
+
+    def _seq_swap_rows(self, a, b):
+        for c in range(1, self.seq_table.columnCount()):
+            tmp = self.seq_table.item(a, c).text()
+            self.seq_table.item(a, c).setText(self.seq_table.item(b, c).text())
+            self.seq_table.item(b, c).setText(tmp)
+        self._seq_renumber()
+
+    def _on_seq_clear(self):
+        self.seq_table.setRowCount(0)
+        self.seq_status.setText("Tabela limpa")
+
+    def _on_seq_save(self):
+        data = []
+        for r in range(self.seq_table.rowCount()):
+            row = {}
+            headers = ["q1", "q2", "q3", "q4", "q5", "q6", "garra", "delay_ms"]
+            for c, h in enumerate(headers, start=1):
+                row[h] = self.seq_table.item(r, c).text()
+            data.append(row)
+        import json
+        path, _ = QFileDialog.getSaveFileName(self, "Salvar Sequência", "", "JSON (*.json)")
+        if path:
+            with open(path, "w") as f:
+                json.dump(data, f, indent=2)
+            self.seq_status.setText(f"Salvo: {path}")
+
+    def _on_seq_load(self):
+        import json
+        path, _ = QFileDialog.getOpenFileName(self, "Carregar Sequência", "", "JSON (*.json)")
+        if path:
+            with open(path, "r") as f:
+                raw = json.load(f)
+            # Suporta 2 formatos:
+            #   1) lista direta: [{q1,q2,...,garra,delay_ms}, ...]
+            #   2) com metadados: {name, points: [{angles:[...], gripper, delay_ms}, ...]}
+            if isinstance(raw, dict) and "points" in raw:
+                data = raw["points"]
+            else:
+                data = raw
+            self.seq_table.setRowCount(0)
+            for pt in data:
+                row = self.seq_table.rowCount()
+                self.seq_table.insertRow(row)
+                vals = [str(row + 1)]
+                if "angles" in pt:
+                    # Formato estruturado: {angles: [...], gripper, delay_ms}
+                    for a in pt["angles"]:
+                        vals.append(str(a))
+                    vals.append(str(pt.get("gripper", 0)))
+                    vals.append(str(pt.get("delay_ms", 1000)))
+                else:
+                    # Formato flat: {q1, q2, ..., garra, delay_ms}
+                    for h in ["q1", "q2", "q3", "q4", "q5", "q6", "garra", "delay_ms"]:
+                        vals.append(str(pt.get(h, "0")))
+                for c, v in enumerate(vals):
+                    item = QTableWidgetItem(v)
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+                    self.seq_table.setItem(row, c, item)
+            self.seq_status.setText(f"Carregado: {len(data)} pontos")
+
+    def _on_seq_execute(self):
+        if self.seq_table.rowCount() == 0:
+            self.seq_status.setText("Nenhum ponto na sequência")
+            return
+        # Copia dados da tabela NA MAIN THREAD (thread-safe)
+        points = []
+        for r in range(self.seq_table.rowCount()):
+            pt = {"angles": [], "gripper": 0.0, "delay_ms": 1000}
+            for c in range(1, 7):
+                item = self.seq_table.item(r, c)
+                pt["angles"].append(float(item.text() if item else "0"))
+            g_item = self.seq_table.item(r, 7)
+            pt["gripper"] = float(g_item.text() if g_item else "0")
+            d_item = self.seq_table.item(r, 8)
+            pt["delay_ms"] = int(d_item.text() if d_item else "1000")
+            points.append(pt)
+
+        self.seq_progress.setValue(0)
+        self.seq_status.setText("Executando...")
+        self._seq_worker = SequenceWorker(self.serial_worker, points)
+        self._seq_worker.progress.connect(self.seq_progress.setValue)
+        self._seq_worker.status.connect(self.seq_status.setText)
+        self._seq_worker.finished.connect(lambda: self.seq_status.setText("Concluído"))
+        self._seq_worker.start()
+
+    def _on_seq_stop(self):
+        if hasattr(self, "_seq_worker") and self._seq_worker.isRunning():
+            self._seq_worker.stop()
+            self.seq_status.setText("Parado")
+
+    # =========================================================================
+    # SERIAL ASYNC
+    # =========================================================================
+    def _serial_async(self, func, *args):
+        """Executa operação serial fora da main thread via QTimer."""
+        QTimer.singleShot(0, lambda: func(*args))
+
+    def _on_joints_send(self):
+        """Envia ângulos da aba JUNTAS para o robô."""
+        try:
+            angles = [float(inp.text()) for inp in self.joint_inputs]
+            gripper = float(self.gripper_input.text())
+            self.serial_worker.send_angles(angles, gripper)
+            self._update_robot_image(angles, gripper)
+            self.statusBar().showMessage("Ângulos enviados", 2000)
+        except Exception as e:
+            self.statusBar().showMessage(f"Erro: {e}", 3000)
+
+    def _on_state_update(self, state):
+        """Atualiza painel esquerdo com dados recebidos do ESP32."""
+        for i, v in enumerate(state.angles):
+            self.angle_labels[i].setText(f"{v:.1f}°")
+        pos, rot, _ = self.kinematics.forward_kinematics(state.angles)
+        yaw, pitch, roll = self.kinematics.rotation_to_euler_zyx(rot)
+        vals = {"X": pos[0], "Y": pos[1], "Z": pos[2],
+                "Pitch": pitch, "Roll": roll, "Yaw": yaw}
+        for k, v in vals.items():
+            self.pose_labels[k].setText(f"{v:.1f}")
+        if state.gripper > 50:
+            self.gripper_status.setText("ABERTA")
+            self.gripper_status.setStyleSheet(f"color: {C_GREEN}; font-weight: bold;")
+        else:
+            self.gripper_status.setText("FECHADA")
+            self.gripper_status.setStyleSheet(f"color: {C_GRAY};")
+        # Throttle: atualiza 3D no máximo a cada 200ms (5 FPS)
+        now = time.monotonic()
+        if now - self._last_3d_update >= 0.2:
+            self._update_robot_image(state.angles, state.gripper)
+            self._last_3d_update = now
+        self._esp_responded = True
+
+    def _on_error(self, msg):
+        self.statusBar().showMessage(f"Erro: {msg}", 5000)
+        self.add_log("ERR", msg)
+
+    def _check_esp_response(self):
+        """Verifica se ESP32 respondeu após 2s; senão, desconecta e avisa."""
+        if self.serial_worker.connected and not self.chk_test.isChecked() and not self._esp_responded:
+            self.serial_worker.disconnect()
+            self.led.setStyleSheet(f"background-color: {C_LED_OFF}; border-radius: 7px;")
+            self.status_label.setText("Status: FALHA — SEM ESP32")
+            self.btn_connect.setText("CONECTAR")
+            self.btn_connect.setStyleSheet(f"background-color: {C_BLUE}; color: white;")
+            self.add_log("ERR", "ESP32 não respondeu em 2s. Verifique porta/cabo ou use MODO TESTE.")
+            self.statusBar().showMessage("Falha: ESP32 não respondeu. Use MODO TESTE para simular.", 5000)
+
+    def _on_connect(self):
+        if self.serial_worker.connected:
+            self.serial_worker.disconnect()
+            self.led.setStyleSheet(f"background-color: {C_LED_OFF}; border-radius: 7px;")
+            self.status_label.setText("Status: DESCONECTADO")
+            self.btn_connect.setText("CONECTAR")
+            self.btn_connect.setStyleSheet(f"background-color: {C_BLUE}; color: white;")
+            self.statusBar().showMessage("Desconectado")
+        else:
+            port = self.dd_port.currentText()
+            baud = int(self.dd_baud.currentText())
+            sim = self.chk_test.isChecked()
+            if self.serial_worker.connect(port, baud, simulation_mode=sim):
+                self.led.setStyleSheet(f"background-color: {C_LED_ON}; border-radius: 7px;")
+                self.btn_connect.setText("DESCONECTAR")
+                self.btn_connect.setStyleSheet(f"background-color: {C_RED}; color: white;")
+                if sim:
+                    self.status_label.setText(f"Status: MODO TESTE - {port}")
+                    self.statusBar().showMessage(f"MODO TESTE ativo em {port}")
+                else:
+                    self.status_label.setText(f"Status: CONECTADO - {port}")
+                    self.statusBar().showMessage(f"Conectado em {port} — aguardando ESP32...")
+                    self._esp_responded = False
+                    self.serial_worker.send_raw("PING")
+                    QTimer.singleShot(2000, self._check_esp_response)
+            else:
+                self.led.setStyleSheet(f"background-color: {C_LED_OFF}; border-radius: 7px;")
+                self.status_label.setText("Status: FALHA")
+                self.statusBar().showMessage(f"Falha na conexão em {port} — marque MODO TESTE para simular")
+
+    def _on_start(self):
+        self.serial_worker.send_start()
+        self.statusBar().showMessage("START enviado", 2000)
+
+    def _on_stop(self):
+        self.serial_worker.send_stop()
+        self.statusBar().showMessage("STOP enviado", 2000)
+
+    def _on_estop(self):
+        self.serial_worker.send_estop()
+        self.led.setStyleSheet(f"background-color: {C_RED}; border-radius: 7px;")
+        self.status_label.setText("Status: PARADA DE EMERGÊNCIA")
+        self.statusBar().showMessage("⚠ PARADA DE EMERGÊNCIA ⚠")
+
+
+# =============================================================================
+# SEQUENCE WORKER (QThread)
+# =============================================================================
+class SequenceWorker(QThread):
+    progress = pyqtSignal(int)
+    status = pyqtSignal(str)
+
+    def __init__(self, serial_worker, points: list):
+        super().__init__()
+        self.serial_worker = serial_worker
+        self.points = points
+        self._running = True
+
+    def run(self):
+        import time
+        total = len(self.points)
+        for r, pt in enumerate(self.points):
+            if not self._running:
+                break
+            self.status.emit(f"Passo {r+1} de {total}")
+            self.serial_worker.send_angles(pt["angles"], pt["gripper"])
+            pct = int((r + 1) / total * 100)
+            self.progress.emit(pct)
+            time.sleep(pt["delay_ms"] / 1000.0)
+
+    def stop(self):
+        self._running = False
