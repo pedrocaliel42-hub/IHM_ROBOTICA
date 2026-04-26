@@ -13,6 +13,9 @@ import math
 import numpy as np
 
 import pyvista as pv
+pv.global_theme.allow_empty_mesh = True
+# Desativar anti-aliasing pesado que causa problemas em GPUs integradas Linux
+pv.global_theme.multi_samples = 1
 from pyvistaqt import QtInteractor
 from PyQt6.QtCore import QTimer
 

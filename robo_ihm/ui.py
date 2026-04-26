@@ -24,7 +24,7 @@ from .kinematics import RobotKinematics
 try:
     from .robot_3d_widget import Robot3DWidget
     HAS_3D = True
-except ImportError:
+except Exception:
     HAS_3D = False
 
 # =============================================================================
@@ -287,12 +287,20 @@ class RobotIHMWindow(QMainWindow):
 
         self._use_3d = HAS_3D
         if self._use_3d:
+            try:
+                _w3d = Robot3DWidget(parent=self)
+                _w3d.setMinimumSize(380, 320)
+            except Exception as _e3d:
+                print(f"[AVISO] Falha ao iniciar 3D ({_e3d}), usando 2D.")
+                self._use_3d = False
+                _w3d = None
+
+        if self._use_3d:
             viz_title = QLabel("Visualização 3D")
             viz_title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 13px;")
             viz_layout.addWidget(viz_title)
 
-            self.widget_3d = Robot3DWidget(parent=self)
-            self.widget_3d.setMinimumSize(380, 320)
+            self.widget_3d = _w3d
             viz_layout.addWidget(self.widget_3d)
 
             # Botões de controle da câmera
