@@ -1,0 +1,10 @@
+{
+  "type": "jogseq",
+  "descricao": "Teste simples: base (q1) ida e volta, 2 ciclos. Comece com o robo na home.",
+  "steps": [
+    { "joint": 1, "delta": 20,  "delay_ms": 2500 },
+    { "joint": 1, "delta": -20, "delay_ms": 2500 },
+    { "joint": 1, "delta": 20,  "delay_ms": 2500 },
+    { "joint": 1, "delta": -20, "delay_ms": 2500 }
+  ]
+}

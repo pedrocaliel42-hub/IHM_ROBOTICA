@@ -1,0 +1,55 @@
+{
+  "type": "jogseq",
+  "steps": [
+    {
+      "joint": 1,
+      "delta": -30.0,
+      "delay_ms": 4000
+    },
+    {
+      "joint": 4,
+      "delta": 180.0,
+      "delay_ms": 16000
+    },
+    {
+      "joint": 5,
+      "delta": 30.0,
+      "delay_ms": 4000
+    },
+    {
+      "joint": 4,
+      "delta": -55.0,
+      "delay_ms": 6000
+    },
+    {
+      "joint": 3,
+      "delta": -180.0,
+      "delay_ms": 16000
+    },
+    {
+      "joint": "G",
+      "delta": 0.0,
+      "delay_ms": 1500
+    },
+    {
+      "joint": 3,
+      "delta": 180.0,
+      "delay_ms": 16000
+    },
+    {
+      "joint": "G",
+      "delta": 100.0,
+      "delay_ms": 5000
+    },
+    {
+      "joint": "G",
+      "delta": 0.0,
+      "delay_ms": 1000
+    },
+    {
+      "joint": "G",
+      "delta": 100.0,
+      "delay_ms": 1000
+    }
+  ]
+}

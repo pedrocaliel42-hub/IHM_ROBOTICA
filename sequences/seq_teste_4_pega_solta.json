@@ -1,0 +1,13 @@
+{
+  "type": "jogseq",
+  "descricao": "Pega-e-solta: abre a garra, posiciona, fecha (pega), recua e abre (solta). Comece na home.",
+  "steps": [
+    { "joint": "G", "delta": 100, "delay_ms": 1500 },
+    { "joint": 1,   "delta": 30,  "delay_ms": 3000 },
+    { "joint": 2,   "delta": 30,  "delay_ms": 3000 },
+    { "joint": "G", "delta": 0,   "delay_ms": 1500 },
+    { "joint": 2,   "delta": -30, "delay_ms": 3000 },
+    { "joint": 1,   "delta": -30, "delay_ms": 3000 },
+    { "joint": "G", "delta": 100, "delay_ms": 1500 }
+  ]
+}

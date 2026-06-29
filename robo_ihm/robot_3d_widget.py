@@ -274,7 +274,7 @@ class Robot3DWidget(QtInteractor):
         for i in range(1, len(positions) - 1):
             pos = positions[i]
             label_name = f"label_{i}"
-            offset = pos + np.array([JOINT_RADIUS + 8, 0, JOINT_RADIUS + 8])
+            offset = pos + np.array([jradius + 8, 0, jradius + 8])
             name = joint_names[i - 1] if i - 1 < len(joint_names) else f"q{i}"
             self.add_point_labels(
                 pv.PolyData(offset.reshape(1, 3)),

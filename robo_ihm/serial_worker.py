@@ -43,8 +43,23 @@ class SerialWorker(QObject):
     def send_gripper(self, pos: float):
         self.mgr.send_gripper(pos)
 
+    def send_jog(self, deltas: list):
+        self.mgr.send_jog(deltas)
+
     def send_home(self):
         self.mgr.send_home()
+
+    def send_ref_home(self):
+        self.mgr.send_ref_home()
+
+    def send_ref_query(self):
+        self.mgr.send_ref_query()
+
+    def send_q23_power(self, enabled: bool):
+        self.mgr.send_q23_power(enabled)
+
+    def send_q2_locked(self, locked: bool):
+        self.mgr.send_q2_locked(locked)
 
     def send_start(self):
         self.mgr.send_start()

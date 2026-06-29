@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QGroupBox, QGridLayout, QTabWidget, QLineEdit,
     QTableWidget, QTableWidgetItem, QProgressBar, QHeaderView,
     QFileDialog, QMessageBox, QTextEdit, QCheckBox,
+    QApplication, QScrollArea,
 )
 from PyQt6.QtCore import Qt, QSize, QTimer, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QColor, QPixmap, QDoubleValidator
@@ -112,8 +113,16 @@ class RobotIHMWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("IHM - Braço Robótico 6 DoF")
-        self.setMinimumSize(QSize(900, 600))
-        self.resize(1280, 800)
+        screen = QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else None
+        screen_width = available.width() if available is not None else 1280
+        screen_height = available.height() if available is not None else 800
+        self._compact_layout = screen_width <= 1400 or screen_height <= 800
+        self.setMinimumSize(QSize(900, 560))
+        self.resize(
+            min(1280, max(900, screen_width - 30)),
+            min(800, max(560, screen_height - 30)),
+        )
         self.setStyleSheet(DARK_STYLESHEET)
 
         self.serial_worker = SerialWorker()
@@ -123,12 +132,19 @@ class RobotIHMWindow(QMainWindow):
         self._esp_responded = False
         self._last_3d_update = 0.0  # throttle para 3D
         self._seq_worker = None  # referência para SequenceWorker
+        self._jogseq_worker = None  # referência para o sequenciamento relativo (jog)
+        self.invert_checks = []  # preenchido em _build_tab_joints
 
         self.config = ROBOT_CONFIG
         self.dh_params = self.config["dh_params"]
         self.num_joints = self.config["num_joints"]
         self.kinematics = RobotKinematics()
         self.home_position = self.config["home_position"]
+        # Posição atual estimada (espaço do usuário) — base para o jog relativo.
+        self._current_angles = list(self.home_position)
+        self._current_gripper = 0.0
+        self._q23_enabled = False
+        self._q2_locked = True
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -143,7 +159,17 @@ class RobotIHMWindow(QMainWindow):
         self.main_split = QHBoxLayout()
         self.main_split.setSpacing(0)
         self.main_split.setContentsMargins(0, 0, 0, 0)
-        self.main_split.addWidget(self._build_left_panel(), stretch=0)
+        left_panel = self._build_left_panel()
+        if self._compact_layout:
+            left_scroll = QScrollArea()
+            left_scroll.setWidget(left_panel)
+            left_scroll.setWidgetResizable(True)
+            left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            left_scroll.setFixedWidth(350)
+            self.main_split.addWidget(left_scroll, stretch=0)
+        else:
+            self.main_split.addWidget(left_panel, stretch=0)
 
         self.tabs = self._build_tabs()
         self.main_split.addWidget(self.tabs, stretch=1)
@@ -162,62 +188,81 @@ class RobotIHMWindow(QMainWindow):
     def _build_top_bar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("top_bar")
-        bar.setFixedHeight(50)
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(10, 5, 10, 5)
+        bar.setFixedHeight(86 if self._compact_layout else 50)
 
-        # LED
         self.led = QLabel()
         self.led.setFixedSize(15, 15)
-        self.led.setStyleSheet(
-            f"background-color: {C_LED_OFF}; border-radius: 7px;"
-        )
-        layout.addWidget(self.led)
-
-        # Status
+        self.led.setStyleSheet(f"background-color: {C_LED_OFF}; border-radius: 7px;")
         self.status_label = QLabel("Status: DESCONECTADO")
-        layout.addWidget(self.status_label)
+        self.reference_label = QLabel("Referência: NÃO REFERENCIADO")
+        self.reference_label.setStyleSheet(f"color: {C_YELLOW}; font-weight: bold;")
 
-        layout.addStretch()
-
-        # Dropdown Porta
         self.dd_port = QComboBox()
-        self.dd_port.setEditable(True)  # permite digitar porta manual
+        self.dd_port.setEditable(True)
         ports = SerialManager.list_ports()
         self.dd_port.addItems(ports if ports else ["MODO TESTE"])
-        layout.addWidget(self.dd_port)
-
-        # Dropdown Baud
         self.dd_baud = QComboBox()
         self.dd_baud.addItems(["9600", "19200", "38400", "57600", "115200"])
         self.dd_baud.setCurrentText("115200")
-        layout.addWidget(self.dd_baud)
-
-        # Modo Teste
         self.chk_test = QCheckBox("MODO TESTE")
         self.chk_test.setStyleSheet(f"color: {C_YELLOW}; font-size: 11px; font-weight: bold;")
-        layout.addWidget(self.chk_test)
 
-        # Botões
         self.btn_connect = _make_btn("CONECTAR", C_BLUE)
         self.btn_connect.setToolTip("Conectar/desconectar porta serial")
         self.btn_connect.clicked.connect(self._on_connect)
-        layout.addWidget(self.btn_connect)
-
         btn_start = _make_btn("START", C_GREEN)
         btn_start.setToolTip("Inicia operação do robô")
         btn_start.clicked.connect(self._on_start)
-        layout.addWidget(btn_start)
-
+        self.btn_q23_power = _make_btn("LIGAR Q2/Q3", C_GRAY)
+        self.btn_q23_power.setToolTip("Liga/desliga o torque dos motores q2 e q3")
+        self.btn_q23_power.clicked.connect(self._on_toggle_q23_power)
+        self.btn_q2_lock = _make_btn("Q2 BLOQUEADA", C_RED)
+        self.btn_q2_lock.setToolTip("Bloqueia/desbloqueia movimentos físicos de q2")
+        self.btn_q2_lock.clicked.connect(self._on_toggle_q2_lock)
         btn_stop = _make_btn("STOP", C_YELLOW, fg="black")
         btn_stop.setToolTip("Para operação com segurança")
         btn_stop.clicked.connect(self._on_stop)
-        layout.addWidget(btn_stop)
-
         btn_estop = _make_btn("E-STOP", C_RED)
         btn_estop.setToolTip("PARADA DE EMERGÊNCIA — para tudo imediatamente")
         btn_estop.clicked.connect(self._on_estop)
-        layout.addWidget(btn_estop)
+
+        if self._compact_layout:
+            outer = QVBoxLayout(bar)
+            outer.setContentsMargins(8, 3, 8, 3)
+            outer.setSpacing(2)
+            status_row = QHBoxLayout()
+            status_row.setSpacing(6)
+            status_row.addWidget(self.led)
+            status_row.addWidget(self.status_label)
+            status_row.addWidget(self.reference_label)
+            status_row.addStretch()
+            status_row.addWidget(self.dd_port)
+            status_row.addWidget(self.dd_baud)
+            status_row.addWidget(self.chk_test)
+            status_row.addWidget(self.btn_connect)
+            action_row = QHBoxLayout()
+            action_row.setSpacing(6)
+            action_row.addStretch()
+            for widget in (
+                btn_start, self.btn_q23_power, self.btn_q2_lock, btn_stop, btn_estop
+            ):
+                action_row.addWidget(widget)
+            action_row.addStretch()
+            outer.addLayout(status_row)
+            outer.addLayout(action_row)
+        else:
+            layout = QHBoxLayout(bar)
+            layout.setContentsMargins(10, 5, 10, 5)
+            for widget in (
+                self.led, self.status_label, self.reference_label
+            ):
+                layout.addWidget(widget)
+            layout.addStretch()
+            for widget in (
+                self.dd_port, self.dd_baud, self.chk_test, self.btn_connect,
+                btn_start, self.btn_q23_power, self.btn_q2_lock, btn_stop, btn_estop
+            ):
+                layout.addWidget(widget)
 
         return bar
 
@@ -226,7 +271,7 @@ class RobotIHMWindow(QMainWindow):
     # =========================================================================
     def _build_left_panel(self) -> QFrame:
         panel = QFrame()
-        panel.setFixedWidth(400)
+        panel.setFixedWidth(340 if self._compact_layout else 400)
         panel.setStyleSheet(
             f"""
             QFrame#left_panel {{
@@ -289,7 +334,10 @@ class RobotIHMWindow(QMainWindow):
         if self._use_3d:
             try:
                 _w3d = Robot3DWidget(parent=self)
-                _w3d.setMinimumSize(380, 320)
+                _w3d.setMinimumSize(
+                    320 if self._compact_layout else 380,
+                    220 if self._compact_layout else 320,
+                )
             except Exception as _e3d:
                 print(f"[AVISO] Falha ao iniciar 3D ({_e3d}), usando 2D.")
                 self._use_3d = False
@@ -369,7 +417,10 @@ class RobotIHMWindow(QMainWindow):
             viz_layout.addWidget(viz_title)
 
             self.img_label = QLabel()
-            self.img_label.setFixedSize(380, 230)
+            self.img_label.setFixedSize(
+                320 if self._compact_layout else 380,
+                200 if self._compact_layout else 230,
+            )
             self.img_label.setStyleSheet(f"background-color: {C_BG}; border: 1px solid {C_BORDER};")
             self.img_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._update_robot_image(self.home_position)
@@ -494,6 +545,16 @@ class RobotIHMWindow(QMainWindow):
     # =========================================================================
     # TABS (Fase 4d)
     # =========================================================================
+    def _scrollable_tab(self, page: QWidget) -> QWidget:
+        if not self._compact_layout:
+            return page
+        scroll = QScrollArea()
+        scroll.setWidget(page)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        return scroll
+
     def _build_tabs(self) -> QTabWidget:
         tabs = QTabWidget()
         tabs.setStyleSheet(f"""
@@ -526,10 +587,12 @@ class RobotIHMWindow(QMainWindow):
                 min-width: 60px;
             }}
         """)
-        tabs.addTab(self._build_tab_joints(), "JUNTAS")
-        tabs.addTab(self._build_tab_fk(), "DIRETA (FK)")
-        tabs.addTab(self._build_tab_ik(), "INVERSA (IK)")
-        tabs.addTab(self._build_tab_sequence(), "SEQUENCIAMENTO")
+        tabs.addTab(self._scrollable_tab(self._build_tab_joints()), "JUNTAS")
+        tabs.addTab(self._scrollable_tab(self._build_tab_jog()), "JOG RELATIVO")
+        tabs.addTab(self._scrollable_tab(self._build_tab_jogseq()), "SEQ. JOG")
+        tabs.addTab(self._scrollable_tab(self._build_tab_fk()), "DIRETA (FK)")
+        tabs.addTab(self._scrollable_tab(self._build_tab_ik()), "INVERSA (IK)")
+        tabs.addTab(self._scrollable_tab(self._build_tab_sequence()), "SEQUENCIAMENTO")
         return tabs
 
     def _build_tab_joints(self) -> QWidget:
@@ -543,6 +606,8 @@ class RobotIHMWindow(QMainWindow):
         layout.addWidget(title)
 
         self.joint_inputs = []
+        self.invert_checks = []
+        invert_defaults = self.config.get("invert_dir", [False] * self.num_joints)
         for i, j in enumerate(self.dh_params):
             row = QHBoxLayout()
             name = QLabel(f"Eixo {i+1} - {j['name']}:")
@@ -555,10 +620,16 @@ class RobotIHMWindow(QMainWindow):
             inp.setFixedWidth(90)
             inp.setValidator(QDoubleValidator(-9999.0, 9999.0, 2))
             self.joint_inputs.append(inp)
+            chk_inv = QCheckBox("Inv.")
+            chk_inv.setChecked(invert_defaults[i] if i < len(invert_defaults) else False)
+            chk_inv.setStyleSheet(f"color: {C_YELLOW}; font-size: 11px;")
+            chk_inv.setToolTip(f"Inverte o sentido de q{i+1} — marque se o motor gira ao contrário")
+            self.invert_checks.append(chk_inv)
             row.addWidget(name)
             row.addWidget(range_lbl)
             row.addWidget(inp)
             row.addWidget(QLabel("°"))
+            row.addWidget(chk_inv)
             row.addStretch()
             layout.addLayout(row)
 
@@ -604,12 +675,188 @@ class RobotIHMWindow(QMainWindow):
         btn_send.clicked.connect(self._on_joints_send)
         btn_home = _make_btn("POSIÇÃO HOME", C_GRAY)
         btn_home.clicked.connect(self._on_home_click)
+        btn_ref_home = _make_btn("CONFIRMAR HOME MANUAL", C_YELLOW, fg="black")
+        btn_ref_home.clicked.connect(self._on_confirm_manual_home)
+        btn_go_home = _make_btn("IR PARA HOME", C_GREEN)
+        btn_go_home.clicked.connect(self._on_go_home)
         action_row.addWidget(btn_send)
         action_row.addWidget(btn_home)
+        action_row.addWidget(btn_ref_home)
+        action_row.addWidget(btn_go_home)
         action_row.addStretch()
         layout.addLayout(action_row)
 
         layout.addStretch()
+        return tab
+
+    def _build_tab_jog(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QLabel("Jog Relativo (incremental)")
+        title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 14px;")
+        layout.addWidget(title)
+
+        hint = QLabel(
+            "Digite o incremento em graus e clique GIRAR. O movimento é relativo "
+            "à posição atual: positivo gira em um sentido, negativo no sentido oposto. "
+            "As demais juntas permanecem paradas.")
+        hint.setStyleSheet("color: #888888; font-size: 11px;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.jog_inputs = []
+        self.jog_current_labels = []
+        for i, j in enumerate(self.dh_params):
+            row = QHBoxLayout()
+            name = QLabel(f"Eixo {i+1} - {j['name']}:")
+            name.setStyleSheet(f"color: {C_TEXT}; font-size: 13px; min-width: 140px;")
+
+            cur_cap = QLabel("atual:")
+            cur_cap.setStyleSheet("color: #888888; font-size: 11px;")
+            cur = QLabel(f"{self._current_angles[i]:.1f}°")
+            cur.setStyleSheet(f"color: {C_LABEL}; font-size: 12px; min-width: 60px;")
+            cur.setAlignment(Qt.AlignmentFlag.AlignRight)
+            self.jog_current_labels.append(cur)
+
+            inp = QLineEdit("10")
+            inp.setAlignment(Qt.AlignmentFlag.AlignRight)
+            inp.setStyleSheet(f"background-color: {C_BG}; color: {C_TEXT}; border: 1px solid {C_BORDER}; border-radius: 4px; padding: 4px;")
+            inp.setFixedWidth(80)
+            inp.setValidator(QDoubleValidator(-9999.0, 9999.0, 2))
+            self.jog_inputs.append(inp)
+
+            btn = _make_btn("GIRAR", C_BLUE)
+            btn.clicked.connect(lambda _checked=False, idx=i: self._on_jog(idx))
+
+            row.addWidget(name)
+            row.addWidget(cur_cap)
+            row.addWidget(cur)
+            row.addWidget(QLabel("Δ"))
+            row.addWidget(inp)
+            row.addWidget(QLabel("°"))
+            row.addWidget(btn)
+            row.addStretch()
+            layout.addLayout(row)
+
+        # Divider
+        div = QFrame()
+        div.setStyleSheet(f"background-color: {C_BORDER}; max-height: 1px;")
+        layout.addWidget(div)
+
+        grip_title = QLabel("Garra")
+        grip_title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 13px;")
+        layout.addWidget(grip_title)
+
+        grip_row = QHBoxLayout()
+        btn_open = _make_btn("ABRIR GARRA", C_GREEN)
+        btn_open.clicked.connect(lambda: self._on_jog_gripper(100))
+        btn_close = _make_btn("FECHAR GARRA", C_GRAY)
+        btn_close.clicked.connect(lambda: self._on_jog_gripper(0))
+        grip_row.addWidget(btn_open)
+        grip_row.addWidget(btn_close)
+        grip_row.addStretch()
+        layout.addLayout(grip_row)
+
+        layout.addStretch()
+        return tab
+
+    def _build_tab_jogseq(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        title = QLabel("Sequenciamento Relativo (Jog)")
+        title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 14px;")
+        layout.addWidget(title)
+
+        subtitle = QLabel(
+            "Cada passo gira UMA junta por um incremento (Δ°) e espera o tempo (Delay). "
+            "Para a garra, use Junta = G e Δ = percentual (0 = fechar, 100 = abrir). "
+            "Os incrementos das juntas acumulam a partir da posição atual no início da execução.")
+        subtitle.setStyleSheet("color: #888888; font-size: 11px;")
+        subtitle.setWordWrap(True)
+        layout.addWidget(subtitle)
+
+        self.jogseq_table = QTableWidget(0, 4)
+        self.jogseq_table.setHorizontalHeaderLabels(["#", "Junta (1-6 / G)", "Δ (° ou %)", "Delay (ms)"])
+        self.jogseq_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.jogseq_table.setStyleSheet(f"""
+            QTableWidget {{
+                background-color: {C_BG};
+                color: {C_TEXT};
+                border: 1px solid {C_BORDER};
+                gridline-color: {C_BORDER};
+            }}
+            QHeaderView::section {{
+                background-color: {C_PANEL};
+                color: {C_TITLE};
+                padding: 4px;
+                border: 1px solid {C_BORDER};
+            }}
+        """)
+        self.jogseq_table.setMaximumHeight(250)
+        layout.addWidget(self.jogseq_table)
+
+        prog_row = QHBoxLayout()
+        self.jogseq_progress = QProgressBar()
+        self.jogseq_progress.setStyleSheet(f"""
+            QProgressBar {{
+                border: 1px solid {C_BORDER};
+                background-color: {C_BG};
+                color: {C_TEXT};
+                text-align: center;
+            }}
+            QProgressBar::chunk {{ background-color: {C_BLUE}; }}
+        """)
+        self.jogseq_progress.setMaximum(100)
+        self.jogseq_status = QLabel("Pronto")
+        self.jogseq_status.setStyleSheet(f"color: {C_TEXT}; font-size: 11px;")
+        prog_row.addWidget(self.jogseq_progress, stretch=1)
+        prog_row.addWidget(self.jogseq_status)
+        layout.addLayout(prog_row)
+
+        btn_row1 = QHBoxLayout()
+        btn_add = _make_btn("ADD JUNTA", C_BLUE)
+        btn_add.clicked.connect(self._on_jogseq_add)
+        btn_add_grip = _make_btn("ADD GARRA", C_GREEN)
+        btn_add_grip.clicked.connect(self._on_jogseq_add_gripper)
+        btn_remove = _make_btn("REMOVER PASSO", C_RED)
+        btn_remove.clicked.connect(self._on_jogseq_remove)
+        btn_up = _make_btn("↑ CIMA", C_GRAY)
+        btn_up.clicked.connect(self._on_jogseq_move_up)
+        btn_down = _make_btn("↓ BAIXO", C_GRAY)
+        btn_down.clicked.connect(self._on_jogseq_move_down)
+        btn_row1.addWidget(btn_add)
+        btn_row1.addWidget(btn_add_grip)
+        btn_row1.addWidget(btn_remove)
+        btn_row1.addWidget(btn_up)
+        btn_row1.addWidget(btn_down)
+        btn_row1.addStretch()
+        layout.addLayout(btn_row1)
+
+        btn_row2 = QHBoxLayout()
+        btn_exec = _make_btn("▶ EXECUTAR", C_GREEN)
+        btn_exec.clicked.connect(self._on_jogseq_execute)
+        btn_stop = _make_btn("■ PARAR", C_RED)
+        btn_stop.clicked.connect(self._on_jogseq_stop)
+        btn_save = _make_btn("💾 SALVAR", C_GRAY)
+        btn_save.clicked.connect(self._on_jogseq_save)
+        btn_load = _make_btn("📂 CARREGAR", C_GRAY)
+        btn_load.clicked.connect(self._on_jogseq_load)
+        btn_clear = _make_btn("🗑 LIMPAR", C_GRAY)
+        btn_clear.clicked.connect(self._on_jogseq_clear)
+        btn_row2.addWidget(btn_exec)
+        btn_row2.addWidget(btn_stop)
+        btn_row2.addWidget(btn_save)
+        btn_row2.addWidget(btn_load)
+        btn_row2.addWidget(btn_clear)
+        btn_row2.addStretch()
+        layout.addLayout(btn_row2)
+
         return tab
 
     def _build_tab_fk(self) -> QWidget:
@@ -692,7 +939,9 @@ class RobotIHMWindow(QMainWindow):
         title.setStyleSheet(f"color: {C_TITLE}; font-weight: bold; font-size: 14px;")
         layout.addWidget(title)
 
-        subtitle = QLabel("Insira coordenadas e orientação desejada do efetuador.")
+        subtitle = QLabel(
+            "IK numérica posicional (XYZ). Q2 bloqueada e Q6 fora de uso ficam "
+            "fixas; orientação será habilitada após o comissionamento das 6 juntas.")
         subtitle.setStyleSheet("color: #888888; font-size: 11px;")
         layout.addWidget(subtitle)
 
@@ -860,7 +1109,7 @@ class RobotIHMWindow(QMainWindow):
     # =========================================================================
     def _build_log_panel(self) -> QFrame:
         panel = QFrame()
-        panel.setFixedHeight(180)
+        panel.setFixedHeight(120 if self._compact_layout else 180)
         panel.setStyleSheet(f"""
             QFrame {{
                 background-color: {C_BG};
@@ -906,7 +1155,7 @@ class RobotIHMWindow(QMainWindow):
         cor = cores.get(tipo, C_TEXT)
         self.log_text.append(f'<span style="color:{cor}">[{tipo}] {msg}</span>')
         # Detecta resposta do ESP32 (qualquer RX/OK/ERR não-SYS não-TX)
-        if tipo in ("RX", "OK_") or (tipo == "ERR" and not msg.startswith("[TESTE]")):
+        if tipo == "RX" or (tipo == "ERR" and not msg.startswith("[TESTE]")):
             self._esp_responded = True
         # trunca para 150 blocos se exceder 200
         if self.log_text.document().blockCount() > 150:
@@ -921,12 +1170,36 @@ class RobotIHMWindow(QMainWindow):
     # =========================================================================
     # CALLBACKS
     # =========================================================================
+    def _apply_invert(self, angles: list) -> list:
+        """Aplica (ou reverte) flags de inversão de direção em uma lista de ângulos."""
+        if not self.invert_checks:
+            return list(angles)
+        return [-a if self.invert_checks[i].isChecked() else a
+                for i, a in enumerate(angles)]
+
     def _on_home_click(self):
         """Seta todos os campos de junta para home."""
         for i, j in enumerate(self.dh_params):
             self.joint_inputs[i].setText(str(j['home']))
         self.gripper_input.setText("0")
         self._update_robot_image(self.home_position, 0.0)
+
+    def _on_confirm_manual_home(self):
+        answer = QMessageBox.question(
+            self,
+            "Confirmar home manual",
+            "O robô está fisicamente alinhado às marcas de HOME?\n\n"
+            "Esta ação não movimenta os motores.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.serial_worker.send_ref_home()
+            self.statusBar().showMessage("Confirmação de home enviada", 3000)
+
+    def _on_go_home(self):
+        self.serial_worker.send_home()
+        self.statusBar().showMessage("GO_HOME enviado", 3000)
 
     def _on_fk_calc(self):
         """Calcula FK a partir dos campos da aba FK."""
@@ -951,7 +1224,7 @@ class RobotIHMWindow(QMainWindow):
         """Envia ângulos da aba FK para o robô."""
         try:
             angles = [float(inp.text()) for inp in self.fk_inputs]
-            self.serial_worker.send_angles(angles)
+            self.serial_worker.send_angles(self._apply_invert(angles))
             self._update_robot_image(angles)
             self.statusBar().showMessage("Ângulos FK enviados", 2000)
         except Exception as e:
@@ -966,12 +1239,26 @@ class RobotIHMWindow(QMainWindow):
             pitch = float(self.ik_inputs["Pitch"].text())
             roll = float(self.ik_inputs["Roll"].text())
             yaw = float(self.ik_inputs["Yaw"].text())
-            joints = self.kinematics.inverse_kinematics(x, y, z, yaw, pitch, roll)
+            locked = [5]
+            if self._q2_locked:
+                locked.append(1)
+            joints = self.kinematics.inverse_kinematics(
+                x, y, z, yaw, pitch, roll,
+                seed=self._current_angles,
+                locked_joints=locked,
+            )
             if joints:
                 for i, v in enumerate(joints):
                     self.ik_results[i].setText(f"{v:.2f}°")
                     self.ik_results[i].setStyleSheet(f"color: {C_TEXT};")
-                self.statusBar().showMessage(f"IK OK — envie para o robô", 3000)
+                reached, _, _ = self.kinematics.forward_kinematics(joints)
+                residual = math.sqrt(
+                    (reached[0] - x) ** 2 +
+                    (reached[1] - y) ** 2 +
+                    (reached[2] - z) ** 2)
+                self.statusBar().showMessage(
+                    f"IK XYZ OK — erro {residual:.2f} mm; orientação não controlada",
+                    5000)
                 self._update_robot_image(joints)
             else:
                 for i in range(self.num_joints):
@@ -990,7 +1277,8 @@ class RobotIHMWindow(QMainWindow):
         if self.ik_results[0].text() != "---":
             try:
                 angles = [float(l.text().replace("°", "")) for l in self.ik_results]
-                self.serial_worker.send_angles(angles)
+                gripper = float(self.gripper_input.text())
+                self.serial_worker.send_angles(self._apply_invert(angles), gripper)
                 self.statusBar().showMessage("Ângulos IK enviados", 2000)
             except Exception as e:
                 self.statusBar().showMessage(f"Erro ao enviar IK: {e}", 3000)
@@ -1100,18 +1388,30 @@ class RobotIHMWindow(QMainWindow):
         if self.seq_table.rowCount() == 0:
             self.seq_status.setText("Nenhum ponto na sequência")
             return
+        # Lê uma célula com fallback robusto (célula None, vazia ou inválida -> default)
+        def cell_value(row, col, default):
+            item = self.seq_table.item(row, col)
+            text = item.text().strip() if item is not None else ""
+            if not text:
+                return default
+            try:
+                return type(default)(text)
+            except ValueError:
+                return default
+
         # Copia dados da tabela NA MAIN THREAD (thread-safe)
         points = []
         for r in range(self.seq_table.rowCount()):
             pt = {"angles": [], "gripper": 0.0, "delay_ms": 1000}
             for c in range(1, 7):
-                item = self.seq_table.item(r, c)
-                pt["angles"].append(float(item.text() if item else "0"))
-            g_item = self.seq_table.item(r, 7)
-            pt["gripper"] = float(g_item.text() if g_item else "0")
-            d_item = self.seq_table.item(r, 8)
-            pt["delay_ms"] = int(d_item.text() if d_item else "1000")
+                pt["angles"].append(cell_value(r, c, 0.0))
+            pt["gripper"] = cell_value(r, 7, 0.0)
+            pt["delay_ms"] = cell_value(r, 8, 1000)
             points.append(pt)
+
+        # Aplica inversão de direção antes de enviar ao SequenceWorker
+        for pt in points:
+            pt["angles"] = self._apply_invert(pt["angles"])
 
         self.seq_progress.setValue(0)
         self.seq_status.setText("Executando...")
@@ -1138,17 +1438,247 @@ class RobotIHMWindow(QMainWindow):
         try:
             angles = [float(inp.text()) for inp in self.joint_inputs]
             gripper = float(self.gripper_input.text())
-            self.serial_worker.send_angles(angles, gripper)
+            self.serial_worker.send_angles(self._apply_invert(angles), gripper)
             self._update_robot_image(angles, gripper)
             self.statusBar().showMessage("Ângulos enviados", 2000)
         except Exception as e:
             self.statusBar().showMessage(f"Erro: {e}", 3000)
 
+    def _on_jog(self, i):
+        """Jog relativo de uma única junta: gira o incremento informado, sem limite
+        e sem memorizar posição (comando JOG no firmware)."""
+        try:
+            delta = float(self.jog_inputs[i].text())
+        except ValueError:
+            self.statusBar().showMessage("Incremento inválido", 3000)
+            return
+
+        deltas = [0.0] * self.num_joints
+        deltas[i] = delta
+        try:
+            self.serial_worker.send_jog(self._apply_invert(deltas))
+        except Exception as e:
+            self.statusBar().showMessage(f"Erro ao enviar: {e}", 3000)
+            return
+
+        self.statusBar().showMessage(f"Jog q{i+1}: {delta:+.1f}°", 3000)
+
+    def _on_jog_gripper(self, percent):
+        """Abre (100%) ou fecha (0%) a garra a partir da aba JOG."""
+        try:
+            self.serial_worker.send_gripper(float(percent))
+        except Exception as e:
+            self.statusBar().showMessage(f"Erro ao enviar garra: {e}", 3000)
+            return
+        self._current_gripper = float(percent)
+        self.statusBar().showMessage(
+            f"Garra: {'ABRIR' if percent >= 50 else 'FECHAR'} ({percent}%)", 3000)
+
+    # ----- Sequenciamento relativo (Jog) -----
+    def _jogseq_insert_row(self, joint, delta, delay):
+        row = self.jogseq_table.rowCount()
+        self.jogseq_table.insertRow(row)
+        vals = [str(row + 1), str(joint), str(delta), str(delay)]
+        for c, v in enumerate(vals):
+            item = QTableWidgetItem(v)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+            self.jogseq_table.setItem(row, c, item)
+        return row
+
+    def _on_jogseq_add(self):
+        """Adiciona um passo de junta (junta 1-6, incremento, delay)."""
+        row = self._jogseq_insert_row("1", "10", "1000")
+        self.jogseq_status.setText(f"Passo {row+1} (junta) adicionado")
+
+    def _on_jogseq_add_gripper(self):
+        """Adiciona um passo de garra (G, percentual, delay). 100=abrir, 0=fechar."""
+        row = self._jogseq_insert_row("G", "100", "1500")
+        self.jogseq_status.setText(f"Passo {row+1} (garra) adicionado")
+
+    def _jogseq_parse_row(self, r):
+        """Lê uma linha. Retorna ('grip', None, percent, delay) ou ('joint', idx, delta, delay).
+        Levanta ValueError em caso de valor inválido."""
+        jtext = self.jogseq_table.item(r, 1).text().strip().upper()
+        value = float(self.jogseq_table.item(r, 2).text())
+        delay = int(float(self.jogseq_table.item(r, 3).text()))
+        if jtext in ("G", "GARRA"):
+            return ("grip", None, value, delay)
+        joint = int(jtext)
+        if not (1 <= joint <= self.num_joints):
+            raise ValueError(f"junta {joint} fora de 1-{self.num_joints}")
+        return ("joint", joint - 1, value, delay)
+
+    def _on_jogseq_remove(self):
+        row = self.jogseq_table.currentRow()
+        if row >= 0:
+            self.jogseq_table.removeRow(row)
+            self._jogseq_renumber()
+            self.jogseq_status.setText("Passo removido")
+
+    def _jogseq_renumber(self):
+        for r in range(self.jogseq_table.rowCount()):
+            self.jogseq_table.item(r, 0).setText(str(r + 1))
+
+    def _on_jogseq_move_up(self):
+        row = self.jogseq_table.currentRow()
+        if row > 0:
+            self._jogseq_swap_rows(row, row - 1)
+            self.jogseq_table.selectRow(row - 1)
+
+    def _on_jogseq_move_down(self):
+        row = self.jogseq_table.currentRow()
+        if 0 <= row < self.jogseq_table.rowCount() - 1:
+            self._jogseq_swap_rows(row, row + 1)
+            self.jogseq_table.selectRow(row + 1)
+
+    def _jogseq_swap_rows(self, a, b):
+        for c in range(1, self.jogseq_table.columnCount()):
+            ta = self.jogseq_table.item(a, c).text()
+            tb = self.jogseq_table.item(b, c).text()
+            self.jogseq_table.item(a, c).setText(tb)
+            self.jogseq_table.item(b, c).setText(ta)
+        self._jogseq_renumber()
+
+    def _on_jogseq_clear(self):
+        self.jogseq_table.setRowCount(0)
+        self.jogseq_status.setText("Tabela limpa")
+
+    def _on_jogseq_save(self):
+        import json
+        steps = []
+        for r in range(self.jogseq_table.rowCount()):
+            try:
+                kind, idx, value, delay = self._jogseq_parse_row(r)
+            except (ValueError, AttributeError):
+                self.jogseq_status.setText(f"Passo {r+1} inválido — corrija antes de salvar")
+                return
+            steps.append({
+                "joint": "G" if kind == "grip" else idx + 1,
+                "delta": value,
+                "delay_ms": delay,
+            })
+        if not steps:
+            self.jogseq_status.setText("Nada para salvar")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Salvar Sequência Jog", "", "JSON (*.json)")
+        if path:
+            data = {"type": "jogseq", "steps": steps}
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            self.jogseq_status.setText(f"Salvo: {path}")
+
+    def _on_jogseq_load(self):
+        import json
+        path, _ = QFileDialog.getOpenFileName(self, "Carregar Sequência Jog", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception as e:
+            self.jogseq_status.setText(f"Erro ao ler arquivo: {e}")
+            return
+        # Aceita {"steps": [...]} ou lista direta [{joint, delta, delay_ms}, ...]
+        steps = raw.get("steps", raw) if isinstance(raw, dict) else raw
+        self.jogseq_table.setRowCount(0)
+        for st in steps:
+            row = self.jogseq_table.rowCount()
+            self.jogseq_table.insertRow(row)
+            vals = [
+                str(row + 1),
+                str(st.get("joint", 1)),
+                str(st.get("delta", 0)),
+                str(st.get("delay_ms", 1000)),
+            ]
+            for c, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+                self.jogseq_table.setItem(row, c, item)
+        self.jogseq_status.setText(f"Carregado: {self.jogseq_table.rowCount()} passos")
+
+    def _on_jogseq_execute(self):
+        """Monta comandos relativos (JOG por junta / GRP para garra) e executa em sequência.
+        Cada passo é puramente relativo — sem limite e sem memorizar posição."""
+        n = self.jogseq_table.rowCount()
+        if n == 0:
+            self.jogseq_status.setText("Nenhum passo na sequência")
+            return
+
+        commands = []
+        for r in range(n):
+            try:
+                kind, idx, value, delay = self._jogseq_parse_row(r)
+            except (ValueError, AttributeError) as e:
+                self.jogseq_status.setText(f"Passo {r+1}: valores inválidos ({e})")
+                return
+
+            if kind == "grip":
+                pct = max(0.0, min(100.0, value))
+                commands.append({
+                    "cmd": f"GRP,{pct:.1f}",
+                    "delay_ms": delay,
+                    "label": f"Passo {r+1}: garra {pct:.0f}%",
+                })
+            else:
+                deltas = [0.0] * self.num_joints
+                deltas[idx] = value
+                inv = self._apply_invert(deltas)
+                cmd = "JOG," + ",".join(f"{d:.2f}" for d in inv)
+                commands.append({
+                    "cmd": cmd,
+                    "delay_ms": delay,
+                    "label": f"Passo {r+1}: q{idx+1} {value:+.1f}°",
+                })
+
+        self.jogseq_progress.setValue(0)
+        self.jogseq_status.setText("Executando...")
+        self._jogseq_worker = CommandSeqWorker(self.serial_worker, commands)
+        self._jogseq_worker.progress.connect(self.jogseq_progress.setValue)
+        self._jogseq_worker.status.connect(self.jogseq_status.setText)
+        self._jogseq_worker.finished.connect(lambda: self.jogseq_status.setText("Concluído"))
+        self._jogseq_worker.start()
+
+    def _on_jogseq_stop(self):
+        if self._jogseq_worker is not None and self._jogseq_worker.isRunning():
+            self._jogseq_worker.stop()
+            self.jogseq_status.setText("Parado")
+
     def _on_state_update(self, state):
         """Atualiza painel esquerdo com dados recebidos do ESP32."""
-        for i, v in enumerate(state.angles):
+        # Converte ângulos do espaço do firmware para espaço do usuário (desfaz inversão)
+        display_angles = self._apply_invert(state.angles)
+        self._current_angles = list(display_angles)
+        self._current_gripper = state.gripper
+        self._q23_enabled = state.q23_enabled
+        self._q2_locked = state.q2_locked
+        if self._q2_locked:
+            self.btn_q2_lock.setText("Q2 BLOQUEADA")
+            self.btn_q2_lock.setStyleSheet(f"background-color: {C_RED}; color: white;")
+        else:
+            self.btn_q2_lock.setText("Q2 ATIVA")
+            self.btn_q2_lock.setStyleSheet(f"background-color: {C_GREEN}; color: white;")
+        if self._q23_enabled:
+            self.btn_q23_power.setText("DESLIGAR Q2/Q3")
+            self.btn_q23_power.setStyleSheet(f"background-color: {C_YELLOW}; color: black;")
+        else:
+            self.btn_q23_power.setText("LIGAR Q2/Q3")
+            self.btn_q23_power.setStyleSheet(f"background-color: {C_GRAY}; color: white;")
+        if state.reference == "REFERENCED":
+            self.reference_label.setText("Referência: REFERENCIADO")
+            self.reference_label.setStyleSheet(f"color: {C_GREEN}; font-weight: bold;")
+        elif state.reference == "REFERENCE_LOST":
+            self.reference_label.setText("Referência: PERDIDA")
+            self.reference_label.setStyleSheet(f"color: {C_RED}; font-weight: bold;")
+        else:
+            self.reference_label.setText("Referência: NÃO REFERENCIADO")
+            self.reference_label.setStyleSheet(f"color: {C_YELLOW}; font-weight: bold;")
+        if hasattr(self, "jog_current_labels"):
+            for i, v in enumerate(display_angles):
+                if i < len(self.jog_current_labels):
+                    self.jog_current_labels[i].setText(f"{v:.1f}°")
+        for i, v in enumerate(display_angles):
             self.angle_labels[i].setText(f"{v:.1f}°")
-        pos, rot, _ = self.kinematics.forward_kinematics(state.angles)
+        pos, rot, _ = self.kinematics.forward_kinematics(display_angles)
         yaw, pitch, roll = self.kinematics.rotation_to_euler_zyx(rot)
         vals = {"X": pos[0], "Y": pos[1], "Z": pos[2],
                 "Pitch": pitch, "Roll": roll, "Yaw": yaw}
@@ -1163,7 +1693,7 @@ class RobotIHMWindow(QMainWindow):
         # Throttle: atualiza 3D no máximo a cada 200ms (5 FPS)
         now = time.monotonic()
         if now - self._last_3d_update >= 0.2:
-            self._update_robot_image(state.angles, state.gripper)
+            self._update_robot_image(display_angles, state.gripper)
             self._last_3d_update = now
         self._esp_responded = True
 
@@ -1206,6 +1736,7 @@ class RobotIHMWindow(QMainWindow):
                     self.statusBar().showMessage(f"Conectado em {port} — aguardando ESP32...")
                     self._esp_responded = False
                     self.serial_worker.send_raw("PING")
+                    self.serial_worker.send_ref_query()
                     QTimer.singleShot(2000, self._check_esp_response)
             else:
                 self.led.setStyleSheet(f"background-color: {C_LED_OFF}; border-radius: 7px;")
@@ -1215,6 +1746,40 @@ class RobotIHMWindow(QMainWindow):
     def _on_start(self):
         self.serial_worker.send_start()
         self.statusBar().showMessage("START enviado", 2000)
+
+    def _on_toggle_q23_power(self):
+        enable = not self._q23_enabled
+        if not enable:
+            answer = QMessageBox.warning(
+                self,
+                "Desligar q2 e q3",
+                "Q2 e Q3 podem ceder com o peso do braço.\n"
+                "O sistema manterá a posição estimada. Deseja continuar?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.serial_worker.send_q23_power(enable)
+        self.statusBar().showMessage(
+            f"{'Ligando' if enable else 'Desligando'} q2 e q3...", 3000)
+
+    def _on_toggle_q2_lock(self):
+        locked = not self._q2_locked
+        if not locked:
+            answer = QMessageBox.warning(
+                self,
+                "Ativar movimentos de q2",
+                "Q2 não está sustentando o peso adequadamente.\n"
+                "Deseja realmente liberar seus movimentos?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.serial_worker.send_q2_locked(locked)
+        self.statusBar().showMessage(
+            f"Q2 {'bloqueada' if locked else 'liberada'}", 3000)
 
     def _on_stop(self):
         self.serial_worker.send_stop()
@@ -1253,6 +1818,38 @@ class RobotIHMWindow(QMainWindow):
 # =============================================================================
 # SEQUENCE WORKER (QThread)
 # =============================================================================
+class CommandSeqWorker(QThread):
+    """Executa uma lista de comandos crus (str) com delay entre eles.
+    Usado pelo sequenciamento relativo (JOG/GRP)."""
+    progress = pyqtSignal(int)
+    status = pyqtSignal(str)
+
+    def __init__(self, serial_worker, commands: list):
+        super().__init__()
+        self.serial_worker = serial_worker
+        self.commands = commands  # [{"cmd": str, "delay_ms": int, "label": str}]
+        self._running = True
+
+    def run(self):
+        import time
+        total = len(self.commands)
+        for r, c in enumerate(self.commands):
+            if not self._running:
+                break
+            self.status.emit(c.get("label", f"Passo {r+1} de {total}"))
+            self.serial_worker.send_raw(c["cmd"])
+            self.progress.emit(int((r + 1) / total * 100))
+            remaining = c["delay_ms"] / 1000.0
+            while remaining > 0 and self._running:
+                step = min(0.05, remaining)
+                time.sleep(step)
+                remaining -= step
+
+    def stop(self):
+        self._running = False
+        self.wait(3000)
+
+
 class SequenceWorker(QThread):
     progress = pyqtSignal(int)
     status = pyqtSignal(str)

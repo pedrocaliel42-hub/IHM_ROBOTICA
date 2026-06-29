@@ -1,0 +1,12 @@
+{
+  "type": "jogseq",
+  "descricao": "Movimento articulado: base, ombro e cotovelo em sequencia e retorno. Comece na home.",
+  "steps": [
+    { "joint": 1, "delta": 30,  "delay_ms": 3000 },
+    { "joint": 2, "delta": 40,  "delay_ms": 3500 },
+    { "joint": 3, "delta": -30, "delay_ms": 3000 },
+    { "joint": 2, "delta": -40, "delay_ms": 3500 },
+    { "joint": 3, "delta": 30,  "delay_ms": 3000 },
+    { "joint": 1, "delta": -30, "delay_ms": 3000 }
+  ]
+}

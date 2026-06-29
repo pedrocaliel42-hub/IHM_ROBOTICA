@@ -27,6 +27,7 @@ class RobotKinematics:
         self.dh_table = self._build_dh_table()
         self.home_position = self.config["home_position"]
         self.cartesian_limits = self.config.get("cartesian_limits", {})
+        self.uses_space_axes = self.config.get("kinematic_model") == "space_axes_home"
 
     def _build_dh_table(self) -> List[DHParameters]:
         """Constroi tabela DH a partir do dicionário de config."""
@@ -65,6 +66,15 @@ class RobotKinematics:
         if len(joints_deg) != self.num_joints:
             raise ValueError(f"Esperado {self.num_joints} juntas, recebido {len(joints_deg)}")
 
+        if self.uses_space_axes:
+            T = self._space_chain_transform(joints_deg)
+            tcp = self.config["tcp"]
+            M = np.eye(4, dtype=float)
+            M[:3, :3] = np.asarray(tcp["rotation_home"], dtype=float)
+            M[:3, 3] = np.asarray(tcp["position_home"], dtype=float)
+            T = T @ M
+            return T[:3, 3], T[:3, :3], T
+
         T = np.eye(4, dtype=float)
         for i, q_deg in enumerate(joints_deg):
             q_rad = math.radians(q_deg)
@@ -76,10 +86,50 @@ class RobotKinematics:
         rot = T[:3, :3]
         return pos, rot, T
 
+    @staticmethod
+    def _axis_rotation(axis: np.ndarray, angle: float) -> np.ndarray:
+        axis = axis / np.linalg.norm(axis)
+        x, y, z = axis
+        K = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]], dtype=float)
+        return np.eye(3) + math.sin(angle) * K + (1 - math.cos(angle)) * (K @ K)
+
+    @classmethod
+    def _rotation_about_line(cls, axis, point, angle) -> np.ndarray:
+        axis = np.asarray(axis, dtype=float)
+        point = np.asarray(point, dtype=float)
+        R = cls._axis_rotation(axis, angle)
+        T = np.eye(4, dtype=float)
+        T[:3, :3] = R
+        T[:3, 3] = point - R @ point
+        return T
+
+    def _space_chain_transform(self, joints_deg: List[float]) -> np.ndarray:
+        T = np.eye(4, dtype=float)
+        for q_deg, joint in zip(joints_deg, self.config["joints"]):
+            effective_deg = joint["joint_sign"] * (q_deg - joint["q_home"])
+            T = T @ self._rotation_about_line(
+                joint["axis_home"], joint["origin_home"], math.radians(effective_deg))
+        return T
+
     def get_joint_positions(self, joints_deg: List[float]) -> List[np.ndarray]:
         """Retorna lista de 7 posições XYZ: [base, q1, q2, q3, q4, q5, efetuador]."""
         if len(joints_deg) != self.num_joints:
             raise ValueError(f"Esperado {self.num_joints} juntas, recebido {len(joints_deg)}")
+
+        if self.uses_space_axes:
+            positions = []
+            T = np.eye(4, dtype=float)
+            for q_deg, joint in zip(joints_deg, self.config["joints"]):
+                p = np.ones(4)
+                p[:3] = np.asarray(joint["origin_home"], dtype=float)
+                positions.append((T @ p)[:3])
+                effective_deg = joint["joint_sign"] * (q_deg - joint["q_home"])
+                T = T @ self._rotation_about_line(
+                    joint["axis_home"], joint["origin_home"], math.radians(effective_deg))
+            tcp = np.ones(4)
+            tcp[:3] = np.asarray(self.config["tcp"]["position_home"], dtype=float)
+            positions.append((T @ tcp)[:3])
+            return positions
 
         positions = [np.array([0.0, 0.0, 0.0])]  # base
         T = np.eye(4, dtype=float)
@@ -144,12 +194,21 @@ class RobotKinematics:
         x: float, y: float, z: float,
         yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0,
         wrist_config: str = "up",
+        seed: Optional[List[float]] = None,
+        locked_joints: Optional[List[int]] = None,
     ) -> Optional[List[float]]:
         """Cinemática inversa analítica (Pieper) para pulso esférico.
 
         Entrada: x,y,z em mm; yaw,pitch,roll em GRAUS.
         Saída: lista de 6 ângulos em GRAUS ou None se inválido.
         """
+        if self.uses_space_axes:
+            return self._inverse_kinematics_numeric(
+                np.array([x, y, z], dtype=float),
+                seed=seed,
+                locked_joints=locked_joints,
+            )
+
         dh = self.config["dh_params"]
 
         # Parâmetros DH usados na IK (não hardcoded)
@@ -251,6 +310,103 @@ class RobotKinematics:
 
         return joints
 
+    def _inverse_kinematics_numeric(
+        self,
+        target_position: np.ndarray,
+        seed: Optional[List[float]] = None,
+        locked_joints: Optional[List[int]] = None,
+        position_tolerance_mm: float = 0.5,
+        max_iterations: int = 300,
+    ) -> Optional[List[float]]:
+        """IK posicional por mínimos quadrados amortecidos.
+
+        Usa a mesma FK ``space_axes_home`` e mantém fixas as juntas listadas.
+        Os limites atuais são provisórios e funcionam como limites de software.
+        """
+        if seed is None:
+            seed = self.home_position
+        if len(seed) != self.num_joints:
+            raise ValueError("Semente da IK deve conter todas as juntas")
+
+        locked = set(locked_joints or [])
+        free = [i for i in range(self.num_joints) if i not in locked]
+        if not free:
+            return None
+
+        limits = np.array(
+            [[joint["min"], joint["max"]] for joint in self.config["joints"]],
+            dtype=float,
+        )
+        base_seed = np.clip(np.asarray(seed, dtype=float), limits[:, 0], limits[:, 1])
+
+        # Múltiplas sementes reduzem a chance de parar numa configuração ruim.
+        seeds = [base_seed.copy()]
+        for offset in (30.0, -30.0, 60.0, -60.0):
+            candidate = base_seed.copy()
+            for axis in free:
+                candidate[axis] = np.clip(
+                    candidate[axis] + offset, limits[axis, 0], limits[axis, 1])
+            seeds.append(candidate)
+
+        best = None
+        best_error = float("inf")
+        for initial in seeds:
+            q = initial.copy()
+            for axis in locked:
+                q[axis] = base_seed[axis]
+
+            for _ in range(max_iterations):
+                position, _, _ = self.forward_kinematics(q.tolist())
+                error = target_position - position
+                error_norm = float(np.linalg.norm(error))
+                if error_norm <= position_tolerance_mm:
+                    displacement = np.linalg.norm(q - base_seed)
+                    score = error_norm + 1e-3 * displacement
+                    if score < best_error:
+                        best, best_error = q.copy(), score
+                    break
+
+                jacobian = np.zeros((3, len(free)), dtype=float)
+                epsilon_deg = 0.05
+                for column, axis in enumerate(free):
+                    shifted = q.copy()
+                    shifted[axis] += epsilon_deg
+                    shifted_pos, _, _ = self.forward_kinematics(shifted.tolist())
+                    jacobian[:, column] = (shifted_pos - position) / epsilon_deg
+
+                # Amortecimento adaptativo para singularidades e home estendido.
+                damping = 0.5 + min(error_norm / 200.0, 4.0)
+                system = jacobian @ jacobian.T + (damping ** 2) * np.eye(3)
+                try:
+                    pseudo_inverse = jacobian.T @ np.linalg.inv(system)
+                    delta = pseudo_inverse @ error
+                    # Com 4+ juntas livres há redundância. Use o espaço nulo
+                    # para preferir a solução próxima da posição atual.
+                    nullspace = np.eye(len(free)) - pseudo_inverse @ jacobian
+                    free_values = q[free]
+                    seed_values = base_seed[free]
+                    delta += nullspace @ (-0.10 * (free_values - seed_values))
+                except np.linalg.LinAlgError:
+                    break
+
+                delta = np.clip(delta, -5.0, 5.0)
+                if float(np.linalg.norm(delta)) < 1e-6:
+                    break
+                for column, axis in enumerate(free):
+                    q[axis] = np.clip(
+                        q[axis] + delta[column], limits[axis, 0], limits[axis, 1])
+                for axis in locked:
+                    q[axis] = base_seed[axis]
+
+            position, _, _ = self.forward_kinematics(q.tolist())
+            residual = float(np.linalg.norm(target_position - position))
+            if residual < best_error and residual <= position_tolerance_mm:
+                best, best_error = q.copy(), residual
+
+        if best is None:
+            return None
+        return [float(value) for value in best]
+
 
 def _run_tests():
     """Testes rápidos conforme plano de implementação."""
@@ -269,7 +425,12 @@ def _run_tests():
     home = robot.home_position
     pos, rot, T = robot.forward_kinematics(home)
     print(f"[INFO] FK home: pos={np.round(pos, 2)}")
-    assert pos[2] > 0, "Z deve ser positivo na home"
+    assert np.allclose(pos, [0, 100, 632]), f"TCP home incorreto: {pos}"
+    expected_points = np.array([
+        [0, 0, 0], [0, 0, 164], [0, 0, 368], [0, -100, 542],
+        [0, -10, 542], [0, -10, 632], [0, 100, 632],
+    ])
+    assert np.allclose(robot.get_joint_positions(home), expected_points)
     print("[PASS] FK home — posição coerente")
 
     # Teste 2.4: Euler roundtrip
@@ -279,23 +440,31 @@ def _run_tests():
         assert np.allclose([y, p, r], [y2, p2, r2], atol=1e-5), f"Euler roundtrip falhou para ({y},{p},{r})"
     print("[PASS] Euler roundtrip (3 casos)")
 
-    # Teste 2.5: FK → IK → FK roundtrip (home)
-    pos_h, rot_h, _ = robot.forward_kinematics(home)
-    y_h, p_h, r_h = RobotKinematics.rotation_to_euler_zyx(rot_h)
-    ik_joints = robot.inverse_kinematics(
-        pos_h[0], pos_h[1], pos_h[2],
-        yaw=y_h, pitch=p_h, roll=r_h,
-        wrist_config="up",
-    )
-    assert ik_joints is not None, "IK da home não deve falhar"
-    pos2, _, _ = robot.forward_kinematics(ik_joints)
-    assert np.allclose(pos_h, pos2, atol=1e-3), f"FK→IK→FK roundtrip falhou: {pos_h} vs {pos2}"
-    print(f"[PASS] FK→IK→FK roundtrip (home) — diferença pos = {np.linalg.norm(pos_h - pos2):.4f} mm")
+    solved_home = robot.inverse_kinematics(
+        *pos, seed=home, locked_joints=[1, 5])
+    assert solved_home is not None and np.allclose(solved_home, home)
+    print("[PASS] IK numérica da home")
 
-    # Teste 2.5: IK fora de alcance
-    far = robot.inverse_kinematics(5000, 0, 0)
-    assert far is None, "Posição muito distante deve retornar None"
-    print("[PASS] IK fora de alcance → None")
+    known_pose = [20, 0, 25, -15, 30, 0]
+    target, _, _ = robot.forward_kinematics(known_pose)
+    solved = robot.inverse_kinematics(
+        *target, seed=home, locked_joints=[1, 5])
+    assert solved is not None, "IK deveria alcançar pose gerada pela FK"
+    reached, _, _ = robot.forward_kinematics(solved)
+    assert np.linalg.norm(reached - target) <= 0.5
+    assert abs(solved[1]) < 1e-9 and abs(solved[5]) < 1e-9
+    print("[PASS] FK→IK→FK com q2/q6 bloqueadas")
+
+    assert robot.inverse_kinematics(
+        5000, 5000, 5000, seed=home, locked_joints=[1, 5]) is None
+    print("[PASS] IK rejeita alvo inalcançável")
+
+    nearby = target + np.array([1.0, 0.0, 0.0])
+    solved_nearby = robot.inverse_kinematics(
+        *nearby, seed=solved, locked_joints=[1, 5])
+    assert solved_nearby is not None
+    assert np.linalg.norm(np.asarray(solved_nearby) - np.asarray(solved)) < 10.0
+    print("[PASS] continuidade para alvo cartesiano próximo")
 
     # Teste 2.6: check_joint_limits
     ok = robot.check_joint_limits([0, 0, 90, 0, 0, 0])

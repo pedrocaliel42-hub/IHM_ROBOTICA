@@ -1,0 +1,18 @@
+{
+  "type": "jogseq",
+  "descricao": "Varredura: cada junta q1..q6 gira +15 graus em ordem, depois volta na ordem inversa. Comece na home.",
+  "steps": [
+    { "joint": 1, "delta": 15, "delay_ms": 2000 },
+    { "joint": 2, "delta": 15, "delay_ms": 2000 },
+    { "joint": 3, "delta": 15, "delay_ms": 2000 },
+    { "joint": 4, "delta": 15, "delay_ms": 2000 },
+    { "joint": 5, "delta": 15, "delay_ms": 2000 },
+    { "joint": 6, "delta": 15, "delay_ms": 2000 },
+    { "joint": 6, "delta": -15, "delay_ms": 2000 },
+    { "joint": 5, "delta": -15, "delay_ms": 2000 },
+    { "joint": 4, "delta": -15, "delay_ms": 2000 },
+    { "joint": 3, "delta": -15, "delay_ms": 2000 },
+    { "joint": 2, "delta": -15, "delay_ms": 2000 },
+    { "joint": 1, "delta": -15, "delay_ms": 2000 }
+  ]
+}

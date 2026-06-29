@@ -20,6 +20,9 @@ class RobotState:
     z: float = 0.0
     connected: bool = False
     emergency_stop: bool = False
+    reference: str = "UNREFERENCED"
+    q23_enabled: bool = False
+    q2_locked: bool = True
 
 
 class SerialManager:
@@ -36,7 +39,7 @@ class SerialManager:
         self._send_thread: Optional[threading.Thread] = None
         self.state = RobotState()
         self._simulation = simulation_mode
-        self._sim_angles = [0.0, 0.0, 90.0, 0.0, 0.0, 0.0]
+        self._sim_angles = [0.0] * 6
         self._sim_gripper = 0.0
 
         # Callbacks (injetados pela UI)
@@ -125,16 +128,19 @@ class SerialManager:
                 line = self._sim_pos_line()
                 self._process_line(line)
             else:
-                if self.serial and self.serial.in_waiting:
-                    try:
+                try:
+                    if self.serial and self.serial.in_waiting:
                         line = self.serial.readline().decode("utf-8", errors="replace").strip()
                         if line:
                             self._process_line(line)
-                    except Exception as e:
-                        if self.on_error:
-                            self.on_error(str(e))
-                else:
-                    time.sleep(0.01)
+                    else:
+                        time.sleep(0.01)
+                except Exception as e:
+                    # Porta desconectada/sem permissao: encerra o loop sem derrubar a app.
+                    if self.on_error:
+                        self.on_error(f"Conexão serial perdida: {e}")
+                    self._running = False
+                    break
 
     def _send_loop(self) -> None:
         """Loop de envio: consome fila de comandos."""
@@ -169,11 +175,42 @@ class SerialManager:
             if self.on_log:
                 self.on_log("RX", line[:80])
         elif line.startswith("OK_"):
+            if line == "OK_REF_HOME":
+                self.state.reference = "REFERENCED"
+                if self.on_state_update:
+                    self.on_state_update(self.state)
+            elif line == "OK_Q23_ON":
+                self.state.q23_enabled = True
+                if self.on_state_update:
+                    self.on_state_update(self.state)
+            elif line in ("OK_Q23_OFF", "OK_STOP"):
+                self.state.q23_enabled = False
+                if self.on_state_update:
+                    self.on_state_update(self.state)
+            elif line == "OK_MOVE_DONE":
+                # O Mega habilita os drivers antes de qualquer movimento q1-q5.
+                self.state.q23_enabled = True
+                if self.on_state_update:
+                    self.on_state_update(self.state)
+            elif line == "OK_Q2_LOCKED":
+                self.state.q2_locked = True
+                if self.on_state_update:
+                    self.on_state_update(self.state)
+            elif line == "OK_Q2_UNLOCKED":
+                self.state.q2_locked = False
+                if self.on_state_update:
+                    self.on_state_update(self.state)
             if self.on_log:
                 self.on_log("RX", line)
         elif line.startswith("ERR_"):
             if self.on_log:
                 self.on_log("ERR", line)
+        elif line.startswith("REF,"):
+            self.state.reference = line.split(",", 1)[1]
+            if self.on_state_update:
+                self.on_state_update(self.state)
+            if self.on_log:
+                self.on_log("RX", line)
         elif line == "ESTOP":
             self.state.emergency_stop = True
             if self.on_log:
@@ -198,12 +235,36 @@ class SerialManager:
                 self._sim_angles = [float(p) for p in parts[1:7]]
                 self._sim_gripper = float(parts[7])
             self._process_line("OK_MOVE_DONE")
+        elif cmd.startswith("JOG,"):
+            parts = cmd.split(",")
+            if len(parts) == 7:
+                self._sim_angles = [
+                    current + float(delta)
+                    for current, delta in zip(self._sim_angles, parts[1:7])
+                ]
+            self._process_line("OK_MOVE_DONE")
+            self._process_line(self._sim_pos_line())
         elif cmd.startswith("MOV,"):
             self._process_line("OK_MOVE_DONE")
-        elif cmd == "HOME":
-            self._sim_angles = [0.0, 0.0, 90.0, 0.0, 0.0, 0.0]
+        elif cmd in ("HOME", "GO_HOME"):
+            self._sim_angles = [0.0] * 6
             self._sim_gripper = 0.0
-            self._process_line("OK_HOME_DONE")
+            self._process_line("OK_MOVE_DONE")
+        elif cmd == "REF_HOME":
+            self._sim_angles = [0.0] * 6
+            self.state.reference = "REFERENCED"
+            self._process_line("OK_REF_HOME")
+            self._process_line("REF,REFERENCED")
+        elif cmd == "REF?":
+            self._process_line(f"REF,{self.state.reference}")
+        elif cmd == "Q23_POWER,ON":
+            self._process_line("OK_Q23_ON")
+        elif cmd == "Q23_POWER,OFF":
+            self._process_line("OK_Q23_OFF")
+        elif cmd == "Q2_LOCK,ON":
+            self._process_line("OK_Q2_LOCKED")
+        elif cmd == "Q2_LOCK,OFF":
+            self._process_line("OK_Q2_UNLOCKED")
         elif cmd.startswith("GRP,"):
             self._sim_gripper = float(cmd.split(",")[1])
             self._process_line("OK_GRIPPER_DONE")
@@ -222,6 +283,9 @@ class SerialManager:
 
     def send_angles(self, angles: List[float], gripper: float = 0.0) -> None:
         """Envia comando ANG,q1,...,q6,G."""
+        angles = list(angles)
+        if self.state.q2_locked:
+            angles[1] = self.state.angles[1]
         parts = ",".join(f"{a:.2f}" for a in angles) + f",{gripper:.1f}"
         self._send(f"ANG,{parts}")
 
@@ -234,9 +298,26 @@ class SerialManager:
         """Envia comando GRP,Pos."""
         self._send(f"GRP,{position:.1f}")
 
+    def send_jog(self, deltas: List[float]) -> None:
+        """Envia comando JOG,d1,...,d6 — incrementos relativos em graus."""
+        parts = ",".join(f"{d:.2f}" for d in deltas)
+        self._send(f"JOG,{parts}")
+
     def send_home(self) -> None:
-        """Envia comando HOME."""
-        self._send("HOME")
+        """Envia comando GO_HOME."""
+        self._send("GO_HOME")
+
+    def send_ref_home(self) -> None:
+        self._send("REF_HOME")
+
+    def send_ref_query(self) -> None:
+        self._send("REF?")
+
+    def send_q23_power(self, enabled: bool) -> None:
+        self._send(f"Q23_POWER,{'ON' if enabled else 'OFF'}")
+
+    def send_q2_locked(self, locked: bool) -> None:
+        self._send(f"Q2_LOCK,{'ON' if locked else 'OFF'}")
 
     def send_start(self) -> None:
         """Envia comando START."""
