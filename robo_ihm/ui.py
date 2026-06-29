@@ -3,6 +3,7 @@
 import io
 import math
 import time
+from pathlib import Path
 
 from PIL import Image, ImageDraw
 
@@ -145,6 +146,10 @@ class RobotIHMWindow(QMainWindow):
         self._current_gripper = 0.0
         self._q23_enabled = False
         self._q2_locked = True
+        self._ik_last_solution = None
+        self._ik_suggested_target = None
+        self._ik_solution_sendable = False
+        self._loaded_sequence_requires_q2_unlocked = False
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -940,10 +945,23 @@ class RobotIHMWindow(QMainWindow):
         layout.addWidget(title)
 
         subtitle = QLabel(
-            "IK numérica posicional (XYZ). Q2 bloqueada e Q6 fora de uso ficam "
-            "fixas; orientação será habilitada após o comissionamento das 6 juntas.")
+            "IK numérica posicional (XYZ). Escolha abaixo se Q2 participa do "
+            "cálculo; Q6 permanece fixa enquanto estiver fora de uso.")
         subtitle.setStyleSheet("color: #888888; font-size: 11px;")
         layout.addWidget(subtitle)
+
+        self.ik_use_q2_checkbox = QCheckBox("Permitir Q2 no cálculo da IK")
+        self.ik_use_q2_checkbox.setChecked(False)
+        self.ik_use_q2_checkbox.setToolTip(
+            "Desmarcada: Q2 permanece no ângulo atual. "
+            "Marcada: a IK pode alterar Q2 na simulação.")
+        self.ik_use_q2_checkbox.toggled.connect(self._on_ik_q2_mode_changed)
+        layout.addWidget(self.ik_use_q2_checkbox)
+
+        self.ik_q2_status = QLabel("")
+        self.ik_q2_status.setWordWrap(True)
+        layout.addWidget(self.ik_q2_status)
+        self._update_ik_q2_status()
 
         self.ik_inputs = {}
         ik_defaults = self.config.get("ik_defaults", {})
@@ -952,9 +970,6 @@ class RobotIHMWindow(QMainWindow):
             ("X", "mm", ik_defaults.get("x", 120.0), ik_limits.get("x", (-500, 800))),
             ("Y", "mm", ik_defaults.get("y", 50.0), ik_limits.get("y", (-500, 500))),
             ("Z", "mm", ik_defaults.get("z", 300.0), ik_limits.get("z", (0, 800))),
-            ("Pitch", "°", ik_defaults.get("pitch", 0.0), ik_limits.get("pitch", (-180, 180))),
-            ("Roll", "°", ik_defaults.get("roll", 0.0), ik_limits.get("roll", (-180, 180))),
-            ("Yaw", "°", ik_defaults.get("yaw", 0.0), ik_limits.get("yaw", (-180, 180))),
         ]
         for i, (k, u, default, (lo, hi)) in enumerate(ik_fields):
             row = QHBoxLayout()
@@ -974,15 +989,64 @@ class RobotIHMWindow(QMainWindow):
             row.addStretch()
             layout.addLayout(row)
 
+        quick_row = QHBoxLayout()
+        btn_current = _make_btn("USAR TCP ATUAL", C_GRAY)
+        btn_current.clicked.connect(self._on_ik_use_current)
+        btn_home = _make_btn("ALVO HOME", C_GRAY)
+        btn_home.clicked.connect(self._on_ik_use_home)
+        quick_row.addWidget(btn_current)
+        quick_row.addWidget(btn_home)
+        quick_row.addStretch()
+        layout.addLayout(quick_row)
+
+        jog_group = QGroupBox("Ajuste cartesiano do alvo")
+        jog_layout = QGridLayout(jog_group)
+        jog_layout.setSpacing(5)
+        jog_layout.addWidget(QLabel("Passo:"), 0, 0)
+        self.ik_step_combo = QComboBox()
+        self.ik_step_combo.addItems(["1", "5", "10", "25", "50"])
+        self.ik_step_combo.setCurrentText("10")
+        self.ik_step_combo.setFixedWidth(70)
+        jog_layout.addWidget(self.ik_step_combo, 0, 1)
+        jog_layout.addWidget(QLabel("mm"), 0, 2)
+
+        for row_index, axis in enumerate(("X", "Y", "Z"), start=1):
+            axis_label = QLabel(axis)
+            axis_label.setStyleSheet(f"color: {C_LABEL}; font-weight: bold;")
+            minus = _make_btn(f"{axis} −", C_GRAY)
+            plus = _make_btn(f"{axis} +", C_BLUE)
+            minus.clicked.connect(
+                lambda _checked=False, selected_axis=axis:
+                    self._on_ik_cartesian_step(selected_axis, -1.0))
+            plus.clicked.connect(
+                lambda _checked=False, selected_axis=axis:
+                    self._on_ik_cartesian_step(selected_axis, 1.0))
+            jog_layout.addWidget(axis_label, row_index, 0)
+            jog_layout.addWidget(minus, row_index, 1)
+            jog_layout.addWidget(plus, row_index, 2)
+        layout.addWidget(jog_group)
+
         btns = QHBoxLayout()
         btn_calc = _make_btn("CALCULAR ÂNGULOS", C_BLUE)
         btn_calc.clicked.connect(self._on_ik_calc)
-        btn_send = _make_btn("ENVIAR PARA ROBÔ", C_GREEN)
-        btn_send.clicked.connect(self._on_ik_send)
+        self.btn_ik_send = _make_btn("ENVIAR PARA ROBÔ", C_GREEN)
+        self.btn_ik_send.setEnabled(False)
+        self.btn_ik_send.clicked.connect(self._on_ik_send)
         btns.addWidget(btn_calc)
-        btns.addWidget(btn_send)
+        btns.addWidget(self.btn_ik_send)
         btns.addStretch()
         layout.addLayout(btns)
+
+        self.ik_status_label = QLabel(
+            "Escolha um alvo ou mova o TCP com os botões X/Y/Z.")
+        self.ik_status_label.setWordWrap(True)
+        self.ik_status_label.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        layout.addWidget(self.ik_status_label)
+
+        self.btn_ik_use_suggestion = _make_btn("USAR ALVO ALCANÇÁVEL SUGERIDO", C_YELLOW)
+        self.btn_ik_use_suggestion.setEnabled(False)
+        self.btn_ik_use_suggestion.clicked.connect(self._on_ik_use_suggestion)
+        layout.addWidget(self.btn_ik_use_suggestion)
 
         div = QFrame()
         div.setStyleSheet(f"background-color: {C_BORDER}; max-height: 1px;")
@@ -1230,55 +1294,174 @@ class RobotIHMWindow(QMainWindow):
         except Exception as e:
             self.statusBar().showMessage(f"Erro ao enviar FK: {e}", 3000)
 
+    def _ik_target_from_inputs(self):
+        return [
+            float(self.ik_inputs["X"].text()),
+            float(self.ik_inputs["Y"].text()),
+            float(self.ik_inputs["Z"].text()),
+        ]
+
+    def _set_ik_target_inputs(self, position):
+        for axis, value in zip(("X", "Y", "Z"), position):
+            self.ik_inputs[axis].setText(f"{float(value):.2f}")
+
+    def _ik_locked_joints(self):
+        locked = [5]
+        if not self.ik_use_q2_checkbox.isChecked():
+            locked.append(1)
+        return locked
+
+    def _update_ik_q2_status(self):
+        if not hasattr(self, "ik_use_q2_checkbox"):
+            return
+        if not self.ik_use_q2_checkbox.isChecked():
+            self.ik_q2_status.setText(
+                f"Q2 fixa no cálculo: {self._current_angles[1]:.2f}°")
+            self.ik_q2_status.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        elif self._q2_locked:
+            self.ik_q2_status.setText(
+                "Q2 participa somente da simulação: o movimento físico está bloqueado.")
+            self.ik_q2_status.setStyleSheet(
+                f"color: {C_YELLOW}; font-weight: bold; font-size: 11px;")
+        else:
+            self.ik_q2_status.setText("Q2 liberada no cálculo e no movimento físico.")
+            self.ik_q2_status.setStyleSheet(
+                f"color: {C_GREEN}; font-weight: bold; font-size: 11px;")
+
+    def _on_ik_q2_mode_changed(self, _enabled: bool):
+        self._ik_solution_sendable = False
+        self.btn_ik_send.setEnabled(False)
+        self._update_ik_q2_status()
+        self._on_ik_calc()
+
+    def _on_ik_use_current(self):
+        position, _, _ = self.kinematics.forward_kinematics(self._current_angles)
+        self._set_ik_target_inputs(position)
+        self._on_ik_calc()
+
+    def _on_ik_use_home(self):
+        position, _, _ = self.kinematics.forward_kinematics(self.home_position)
+        self._set_ik_target_inputs(position)
+        self._on_ik_calc()
+
+    def _on_ik_cartesian_step(self, axis: str, direction: float):
+        try:
+            target = self._ik_target_from_inputs()
+            target[("X", "Y", "Z").index(axis)] += (
+                direction * float(self.ik_step_combo.currentText()))
+            self._set_ik_target_inputs(target)
+            self._on_ik_calc()
+        except Exception as error:
+            self.statusBar().showMessage(f"Erro no ajuste cartesiano: {error}", 3000)
+
+    def _on_ik_use_suggestion(self):
+        if self._ik_suggested_target is None:
+            return
+        self._set_ik_target_inputs(self._ik_suggested_target)
+        self._on_ik_calc()
+
+    def _show_ik_target_marker(self, target, exact: bool, reached=None):
+        if self._use_3d and self.widget_3d is not None:
+            self.widget_3d.set_ik_target(target, exact, reached)
+
+    def _set_ik_result_values(self, joints, color):
+        for index, value in enumerate(joints):
+            self.ik_results[index].setText(f"{value:.2f}°")
+            self.ik_results[index].setStyleSheet(f"color: {color};")
+
+    def _clear_ik_result_values(self):
+        for result in self.ik_results:
+            result.setText("---")
+            result.setStyleSheet(f"color: {C_RED};")
+
     def _on_ik_calc(self):
         """Calcula IK a partir dos campos da aba IK."""
         try:
-            x = float(self.ik_inputs["X"].text())
-            y = float(self.ik_inputs["Y"].text())
-            z = float(self.ik_inputs["Z"].text())
-            pitch = float(self.ik_inputs["Pitch"].text())
-            roll = float(self.ik_inputs["Roll"].text())
-            yaw = float(self.ik_inputs["Yaw"].text())
-            locked = [5]
-            if self._q2_locked:
-                locked.append(1)
-            joints = self.kinematics.inverse_kinematics(
-                x, y, z, yaw, pitch, roll,
+            target = self._ik_target_from_inputs()
+            joints, reached, exact = self.kinematics.inverse_kinematics_guided(
+                *target,
                 seed=self._current_angles,
-                locked_joints=locked,
+                locked_joints=self._ik_locked_joints(),
             )
-            if joints:
-                for i, v in enumerate(joints):
-                    self.ik_results[i].setText(f"{v:.2f}°")
-                    self.ik_results[i].setStyleSheet(f"color: {C_TEXT};")
-                reached, _, _ = self.kinematics.forward_kinematics(joints)
+            if joints is not None and exact:
+                q2_requires_motion = abs(joints[1] - self._current_angles[1]) > 0.01
+                q2_simulation_only = (
+                    self.ik_use_q2_checkbox.isChecked() and
+                    self._q2_locked and
+                    q2_requires_motion
+                )
+                self._set_ik_result_values(
+                    joints, C_YELLOW if q2_simulation_only else C_TEXT)
                 residual = math.sqrt(
-                    (reached[0] - x) ** 2 +
-                    (reached[1] - y) ** 2 +
-                    (reached[2] - z) ** 2)
+                    (reached[0] - target[0]) ** 2 +
+                    (reached[1] - target[1]) ** 2 +
+                    (reached[2] - target[2]) ** 2)
+                self._ik_last_solution = list(joints)
+                self._ik_suggested_target = None
+                self._ik_solution_sendable = not q2_simulation_only
+                self.btn_ik_send.setEnabled(self._ik_solution_sendable)
+                self.btn_ik_use_suggestion.setEnabled(False)
+                if q2_simulation_only:
+                    self.ik_status_label.setText(
+                        "SOLUÇÃO VÁLIDA PARA SIMULAÇÃO — desbloqueie fisicamente "
+                        "a Q2 ou desmarque sua participação antes de enviar.")
+                    self.ik_status_label.setStyleSheet(
+                        f"color: {C_YELLOW}; font-weight: bold; font-size: 11px;")
+                else:
+                    self.ik_status_label.setText(
+                        f"ALVO ALCANÇÁVEL — erro estimado {residual:.2f} mm")
+                    self.ik_status_label.setStyleSheet(
+                        f"color: {C_GREEN}; font-weight: bold; font-size: 11px;")
                 self.statusBar().showMessage(
                     f"IK XYZ OK — erro {residual:.2f} mm; orientação não controlada",
                     5000)
                 self._update_robot_image(joints)
+                self._show_ik_target_marker(target, True, reached)
+                return True
+            elif joints is not None:
+                self._set_ik_result_values(joints, C_YELLOW)
+                self._ik_last_solution = list(joints)
+                self._ik_suggested_target = list(reached)
+                self._ik_solution_sendable = False
+                self.btn_ik_send.setEnabled(False)
+                self.btn_ik_use_suggestion.setEnabled(True)
+                self.ik_status_label.setText(
+                    "FORA DO ALCANCE — sugestão: "
+                    f"X={reached[0]:.1f}, Y={reached[1]:.1f}, Z={reached[2]:.1f} mm")
+                self.ik_status_label.setStyleSheet(
+                    f"color: {C_YELLOW}; font-weight: bold; font-size: 11px;")
+                self.statusBar().showMessage(
+                    "Alvo fora do alcance; use a sugestão antes de enviar", 5000)
+                self._update_robot_image(joints)
+                self._show_ik_target_marker(target, False, reached)
+                return False
             else:
-                for i in range(self.num_joints):
-                    self.ik_results[i].setText("---")
-                    self.ik_results[i].setStyleSheet(f"color: {C_RED};")
+                self._clear_ik_result_values()
+                self._ik_last_solution = None
+                self._ik_suggested_target = None
+                self._ik_solution_sendable = False
+                self.btn_ik_send.setEnabled(False)
+                self.btn_ik_use_suggestion.setEnabled(False)
+                self.ik_status_label.setText("Não foi possível encontrar uma solução.")
+                self.ik_status_label.setStyleSheet(
+                    f"color: {C_RED}; font-weight: bold; font-size: 11px;")
+                self._show_ik_target_marker(target, False)
                 self.statusBar().showMessage("IK: Posição fora de alcance", 3000)
+                return False
         except Exception as e:
-            for i in range(self.num_joints):
-                self.ik_results[i].setText("---")
-                self.ik_results[i].setStyleSheet(f"color: {C_RED};")
+            self._clear_ik_result_values()
+            self._ik_solution_sendable = False
+            self.btn_ik_send.setEnabled(False)
             self.statusBar().showMessage(f"Erro IK: {e}", 3000)
+            return False
 
     def _on_ik_send(self):
         """Recalcula IK e envia para o robô."""
-        self._on_ik_calc()
-        if self.ik_results[0].text() != "---":
+        if self._on_ik_calc() and self._ik_solution_sendable:
             try:
-                angles = [float(l.text().replace("°", "")) for l in self.ik_results]
                 gripper = float(self.gripper_input.text())
-                self.serial_worker.send_angles(self._apply_invert(angles), gripper)
+                self.serial_worker.send_angles(
+                    self._apply_invert(self._ik_last_solution), gripper)
                 self.statusBar().showMessage("Ângulos IK enviados", 2000)
             except Exception as e:
                 self.statusBar().showMessage(f"Erro ao enviar IK: {e}", 3000)
@@ -1352,7 +1535,9 @@ class RobotIHMWindow(QMainWindow):
 
     def _on_seq_load(self):
         import json
-        path, _ = QFileDialog.getOpenFileName(self, "Carregar Sequência", "", "JSON (*.json)")
+        default_dir = Path(__file__).resolve().parents[1] / "sequencias"
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Carregar Sequência", str(default_dir), "JSON (*.json)")
         if path:
             with open(path, "r") as f:
                 raw = json.load(f)
@@ -1361,8 +1546,11 @@ class RobotIHMWindow(QMainWindow):
             #   2) com metadados: {name, points: [{angles:[...], gripper, delay_ms}, ...]}
             if isinstance(raw, dict) and "points" in raw:
                 data = raw["points"]
+                self._loaded_sequence_requires_q2_unlocked = bool(
+                    raw.get("requires_q2_unlocked", False))
             else:
                 data = raw
+                self._loaded_sequence_requires_q2_unlocked = False
             self.seq_table.setRowCount(0)
             for pt in data:
                 row = self.seq_table.rowCount()
@@ -1382,11 +1570,24 @@ class RobotIHMWindow(QMainWindow):
                     item = QTableWidgetItem(v)
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
                     self.seq_table.setItem(row, c, item)
-            self.seq_status.setText(f"Carregado: {len(data)} pontos")
+            suffix = (
+                " — requer Q2 liberada"
+                if self._loaded_sequence_requires_q2_unlocked
+                else "")
+            self.seq_status.setText(f"Carregado: {len(data)} pontos{suffix}")
 
     def _on_seq_execute(self):
         if self.seq_table.rowCount() == 0:
             self.seq_status.setText("Nenhum ponto na sequência")
+            return
+        if self._loaded_sequence_requires_q2_unlocked and self._q2_locked:
+            self.seq_status.setText("Execução bloqueada: esta pose requer Q2 liberada")
+            QMessageBox.warning(
+                self,
+                "Q2 bloqueada",
+                "Esta pose movimenta a Q2.\n\n"
+                "Libere a Q2 explicitamente antes de executar.",
+            )
             return
         # Lê uma célula com fallback robusto (célula None, vazia ou inválida -> default)
         def cell_value(row, col, default):
@@ -1651,6 +1852,7 @@ class RobotIHMWindow(QMainWindow):
         self._current_gripper = state.gripper
         self._q23_enabled = state.q23_enabled
         self._q2_locked = state.q2_locked
+        self._update_ik_q2_status()
         if self._q2_locked:
             self.btn_q2_lock.setText("Q2 BLOQUEADA")
             self.btn_q2_lock.setStyleSheet(f"background-color: {C_RED}; color: white;")

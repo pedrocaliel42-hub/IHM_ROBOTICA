@@ -1,0 +1,15 @@
+{
+  "name": "Pose 02 - Observação com Q2 fixa",
+  "description": "Pose moderada para observar o braço. Mantém Q2 e Q6 em zero.",
+  "q2_mode": "fixed",
+  "requires_q2_unlocked": false,
+  "expected_tcp_mm": [99.85, 126.40, 595.21],
+  "points": [
+    {
+      "label": "OBSERVACAO_Q2_FIXA",
+      "angles": [15.0, 0.0, 20.0, -10.0, 15.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 3000
+    }
+  ]
+}

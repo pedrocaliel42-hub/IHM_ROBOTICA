@@ -16,7 +16,8 @@ Interface Homem-Máquina (IHM) para controle e monitoramento de um braço robót
   - Interpolação suave entre poses (opcional)
   - Fallback automático para visualização 2D se PyVista não estiver instalado
 - **Cinemática Direta (FK)** — Calcula pose XYZ do efetuador a partir dos ângulos
-- **Cinemática Inversa (IK)** — Calcula ângulos a partir de posição/orientação desejada (método Pieper)
+- **Cinemática Inversa (IK)** — Solver numérico posicional com ajuste incremental
+  X/Y/Z, marcador visual e sugestão segura para alvos fora do alcance
 - **Controle por Juntas** — Envio direto de ângulos q1–q6 + garra
 - **Sequenciamento** — Tabela de pontos com delay, execução automática, salvar/carregar JSON
 - **Comunicação Serial** — Protocolo ASCII com ESP32 (ANG, MOV, HOME, GRP, POS, etc.)

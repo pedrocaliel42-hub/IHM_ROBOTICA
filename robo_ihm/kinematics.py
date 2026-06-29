@@ -317,6 +317,7 @@ class RobotKinematics:
         locked_joints: Optional[List[int]] = None,
         position_tolerance_mm: float = 0.5,
         max_iterations: int = 300,
+        multi_start: bool = True,
     ) -> Optional[List[float]]:
         """IK posicional por mínimos quadrados amortecidos.
 
@@ -341,12 +342,13 @@ class RobotKinematics:
 
         # Múltiplas sementes reduzem a chance de parar numa configuração ruim.
         seeds = [base_seed.copy()]
-        for offset in (30.0, -30.0, 60.0, -60.0):
-            candidate = base_seed.copy()
-            for axis in free:
-                candidate[axis] = np.clip(
-                    candidate[axis] + offset, limits[axis, 0], limits[axis, 1])
-            seeds.append(candidate)
+        if multi_start:
+            for offset in (30.0, -30.0, 60.0, -60.0):
+                candidate = base_seed.copy()
+                for axis in free:
+                    candidate[axis] = np.clip(
+                        candidate[axis] + offset, limits[axis, 0], limits[axis, 1])
+                seeds.append(candidate)
 
         best = None
         best_error = float("inf")
@@ -407,6 +409,93 @@ class RobotKinematics:
             return None
         return [float(value) for value in best]
 
+    def inverse_kinematics_guided(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        seed: Optional[List[float]] = None,
+        locked_joints: Optional[List[int]] = None,
+        waypoint_step_mm: float = 25.0,
+    ) -> Tuple[Optional[List[float]], np.ndarray, bool]:
+        """IK assistida por continuação cartesiana.
+
+        Primeiro tenta resolver diretamente. Se falhar, percorre uma linha do
+        TCP atual até o alvo em pequenos trechos. Retorna:
+
+        ``(ângulos, posição_alcançada, alvo_exato)``.
+
+        Para um alvo inalcançável, os ângulos representam somente uma sugestão
+        de ponto próximo e não devem ser enviados sem confirmação do operador.
+        """
+        target = np.asarray([x, y, z], dtype=float)
+        if seed is None:
+            seed = list(self.home_position)
+
+        direct = self.inverse_kinematics(
+            x,
+            y,
+            z,
+            seed=seed,
+            locked_joints=locked_joints,
+        )
+        if direct is not None:
+            reached, _, _ = self.forward_kinematics(direct)
+            return direct, reached.copy(), True
+
+        start, _, _ = self.forward_kinematics(seed)
+        delta = target - start
+        distance = float(np.linalg.norm(delta))
+        if distance < 1e-9:
+            return list(seed), start.copy(), True
+
+        waypoint_count = max(2, min(40, int(math.ceil(distance / waypoint_step_mm))))
+        last_q = list(seed)
+        last_position = start.copy()
+        last_fraction = 0.0
+
+        for waypoint_index in range(1, waypoint_count + 1):
+            fraction = waypoint_index / waypoint_count
+            waypoint = start + fraction * delta
+            solved = self._inverse_kinematics_numeric(
+                waypoint,
+                seed=last_q,
+                locked_joints=locked_joints,
+                position_tolerance_mm=0.8,
+                max_iterations=120,
+                multi_start=False,
+            )
+            if solved is None:
+                # Refina a fronteira entre o último ponto válido e o primeiro
+                # inválido, melhorando a sugestão mostrada ao operador.
+                low = last_fraction
+                high = fraction
+                for _ in range(7):
+                    middle = (low + high) / 2.0
+                    candidate_target = start + middle * delta
+                    candidate = self._inverse_kinematics_numeric(
+                        candidate_target,
+                        seed=last_q,
+                        locked_joints=locked_joints,
+                        position_tolerance_mm=1.0,
+                        max_iterations=100,
+                        multi_start=False,
+                    )
+                    if candidate is None:
+                        high = middle
+                    else:
+                        low = middle
+                        last_q = candidate
+                        last_position, _, _ = self.forward_kinematics(last_q)
+                return last_q, last_position.copy(), False
+
+            last_q = solved
+            last_position, _, _ = self.forward_kinematics(last_q)
+            last_fraction = fraction
+
+        residual = float(np.linalg.norm(target - last_position))
+        return last_q, last_position.copy(), residual <= 1.0
+
 
 def _run_tests():
     """Testes rápidos conforme plano de implementação."""
@@ -465,6 +554,18 @@ def _run_tests():
     assert solved_nearby is not None
     assert np.linalg.norm(np.asarray(solved_nearby) - np.asarray(solved)) < 10.0
     print("[PASS] continuidade para alvo cartesiano próximo")
+
+    guided, guided_position, guided_exact = robot.inverse_kinematics_guided(
+        *nearby, seed=home, locked_joints=[1, 5])
+    assert guided is not None and guided_exact
+    assert np.linalg.norm(np.asarray(guided_position) - nearby) <= 1.0
+    print("[PASS] IK assistida alcança alvo próximo")
+
+    suggestion, suggested_position, suggested_exact = robot.inverse_kinematics_guided(
+        5000, 5000, 5000, seed=home, locked_joints=[1, 5])
+    assert suggestion is not None and not suggested_exact
+    assert np.all(np.isfinite(suggested_position))
+    print("[PASS] IK assistida sugere ponto para alvo inalcançável")
 
     # Teste 2.6: check_joint_limits
     ok = robot.check_joint_limits([0, 0, 90, 0, 0, 0])

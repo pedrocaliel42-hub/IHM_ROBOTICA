@@ -274,6 +274,7 @@ class Robot3DWidget(QtInteractor):
         for i in range(1, len(positions) - 1):
             pos = positions[i]
             label_name = f"label_{i}"
+            jradius = JOINT_RADII[i - 1] if i - 1 < len(JOINT_RADII) else JOINT_RADII[-1]
             offset = pos + np.array([jradius + 8, 0, jradius + 8])
             name = joint_names[i - 1] if i - 1 < len(joint_names) else f"q{i}"
             self.add_point_labels(
@@ -284,6 +285,48 @@ class Robot3DWidget(QtInteractor):
                 shape=None,
                 name=label_name,
             )
+
+    def set_ik_target(self, target, reachable: bool, reached=None):
+        """Mostra o alvo da IK e, quando necessário, a sugestão alcançável."""
+        for actor_name in ("ik_target", "ik_reached", "ik_target_path"):
+            self.remove_actor(actor_name)
+
+        target = np.asarray(target, dtype=float)
+        target_mesh = pv.Sphere(
+            radius=9.0,
+            center=target.tolist(),
+            theta_resolution=14,
+            phi_resolution=14,
+        )
+        self.add_mesh(
+            target_mesh,
+            color=C_LINK_B if reachable else C_JOINT_ERR,
+            name="ik_target",
+            smooth_shading=True,
+        )
+
+        if reached is not None and not reachable:
+            reached = np.asarray(reached, dtype=float)
+            reached_mesh = pv.Sphere(
+                radius=8.0,
+                center=reached.tolist(),
+                theta_resolution=14,
+                phi_resolution=14,
+            )
+            self.add_mesh(
+                reached_mesh,
+                color=C_TRAIL,
+                name="ik_reached",
+                smooth_shading=True,
+            )
+            if float(np.linalg.norm(target - reached)) > 1e-6:
+                self.add_mesh(
+                    pv.Line(reached, target),
+                    color=C_JOINT_ERR,
+                    line_width=2,
+                    name="ik_target_path",
+                )
+        self.render()
 
     def _remove_labels(self):
         """Remove todos os labels 3D."""

@@ -1,0 +1,14 @@
+{
+  "name": "Pose 01 - Home com Q2 fixa",
+  "description": "Pose de referência atual. Mantém Q2 e Q6 em zero.",
+  "q2_mode": "fixed",
+  "requires_q2_unlocked": false,
+  "points": [
+    {
+      "label": "HOME_Q2_FIXA",
+      "angles": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 2500
+    }
+  ]
+}

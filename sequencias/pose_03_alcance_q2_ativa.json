@@ -1,0 +1,15 @@
+{
+  "name": "Pose 03 - Alcance com Q2 ativa",
+  "description": "Pose de teste que movimenta Q2 em +15 graus. Usar fisicamente somente após liberar Q2.",
+  "q2_mode": "active",
+  "requires_q2_unlocked": true,
+  "expected_tcp_mm": [203.41, 154.15, 547.09],
+  "points": [
+    {
+      "label": "ALCANCE_Q2_ATIVA",
+      "angles": [15.0, 15.0, 20.0, -10.0, 15.0, 0.0],
+      "gripper": 0.0,
+      "delay_ms": 3500
+    }
+  ]
+}
